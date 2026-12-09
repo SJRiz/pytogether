@@ -2,21 +2,45 @@ import json
 import base64
 import asyncio
 import random
+import uuid
 import y_py as Y
 from urllib.parse import parse_qs
 
 from django.contrib.auth import get_user_model
 from django.conf import settings
-from django.core import signing 
+from django.core import signing
+from django.db import transaction
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from channels.db import database_sync_to_async
 from y_py import YDoc, apply_update
 
 from projects.models import Project
-from utils.redis_helpers import ydoc_key, active_set_key, voice_room_key, user_profile_key, ACTIVE_PROJECTS_SET, DIRTY_PROJECTS_SET, ASYNC_REDIS
-from utils.daily_logger import track_project_opened_async, track_max_room_async, track_max_active_rooms_async, track_ws_connection_async, track_user_async
+from codes.models import Code
+from utils.redis_helpers import (
+    ydoc_key,
+    ydoc_epoch_key,
+    ydoc_lock_key,
+    persist_lock_key,
+    active_set_key,
+    voice_room_key,
+    user_profile_key,
+    persist_ydoc_to_db,
+    ACTIVE_PROJECTS_SET,
+    DIRTY_PROJECTS_SET,
+    ASYNC_REDIS,
+    SYNC_REDIS,
+)
+from utils.daily_logger import (
+    track_project_opened_async,
+    track_max_room_async,
+    track_max_active_rooms_async,
+    track_ws_connection_async,
+    track_user_async,
+)
 
 User = get_user_model()
+ACTIVE_TTL_SECONDS = 90
+
 
 class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
 
@@ -25,6 +49,7 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
         self.project_id = int(self.scope["url_route"]["kwargs"]["project_id"])
         self.room = f"project_room_g{self.group_id}_p{self.project_id}"
         self.forced_disconnect = False
+        self.joined_room = False
 
         self.user = self.scope.get("user")
 
@@ -35,12 +60,9 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
         is_member = await self._validate_membership(self.user, self.group_id, self.project_id)
         print(self.group_id, self.project_id, self.user.email, "is_member:", is_member)
         if not is_member:
-
-            query_string = self.scope['query_string'].decode()
-            params = parse_qs(query_string) # Returns dict like {'token': ['...'], 'share_token': ['...']}
-            
-            # parse_qs returns a list for each key, so we take the first one
-            share_token = params.get('share_token', [None])[0]
+            query_string = self.scope["query_string"].decode()
+            params = parse_qs(query_string)
+            share_token = params.get("share_token", [None])[0]
 
             if not self._validate_share_token(share_token, self.group_id, self.project_id):
                 print(f"Connection rejected: User {self.user.email} is not a member and invalid token.")
@@ -50,44 +72,45 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
         # Connection Accepted
         await self.channel_layer.group_add(self.room, self.channel_name)
         await self.channel_layer.group_add("global_connection_group", self.channel_name)
+        self.joined_room = True
         await self.accept()
         await track_user_async(self.user.pk)
 
         # Mark user active with HINCRBY (adds 1 to their tab count)
         current_connections = await ASYNC_REDIS.hincrby(active_set_key(self.project_id), str(self.user.pk), 1)
-        
-        # 60 second TTL
-        await ASYNC_REDIS.expire(active_set_key(self.project_id), 60)
+
+        await ASYNC_REDIS.expire(active_set_key(self.project_id), ACTIVE_TTL_SECONDS)
         await ASYNC_REDIS.sadd(ACTIVE_PROJECTS_SET, str(self.project_id))
 
         # Create the user profile in the redis cache if not exists
         if not await ASYNC_REDIS.exists(user_profile_key(str(self.user.pk))):
-                color = random.choice(settings.USER_COLORS)
-                await ASYNC_REDIS.hset(user_profile_key(str(self.user.pk)), mapping={
-                    "email": self.user.email,
-                    "color": color["color"],
-                    "colorLight": color["light"]
-                })
-                # Set it to expire after 24 hours
-                await ASYNC_REDIS.expire(user_profile_key(str(self.user.pk)), 86400)
+            color = random.choice(settings.USER_COLORS)
+            await ASYNC_REDIS.hset(user_profile_key(str(self.user.pk)), mapping={
+                "email": self.user.email,
+                "color": color["color"],
+                "colorLight": color["light"],
+            })
+            await ASYNC_REDIS.expire(user_profile_key(str(self.user.pk)), 86400)
 
-        # notify others if this is their first tab opening
+        # Notify others if this is their first tab opening
         if current_connections == 1:
             await self.channel_layer.group_send(self.room, {"type": "users_changed"})
             await track_ws_connection_async(True)
-            
+
         room_users = await ASYNC_REDIS.hlen(active_set_key(self.project_id))
         await track_max_room_async(room_users)
         await track_max_active_rooms_async()
 
-        # Send Initial YJS Sync
-        ydoc_bytes = await self._get_or_create_ydoc_bytes()
-        
+        # Send Initial YJS Sync (with state vector + epoch so reconnecting clients can diff without duplication)
+        ydoc_bytes, sv_bytes, doc_epoch = await self._get_or_create_ydoc_bundle()
+
         await self.send_json({
             "type": "sync",
-            "ydoc_b64": base64.b64encode(ydoc_bytes).decode()
+            "ydoc_b64": base64.b64encode(ydoc_bytes).decode(),
+            "sv_b64": base64.b64encode(sv_bytes).decode(),
+            "doc_epoch": doc_epoch,
         })
-        
+
         await self._send_voice_room_update()
         self.heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
@@ -95,34 +118,39 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
         """Helper to validate signed share links"""
         if not token:
             return False
-        
+
         signer = signing.TimestampSigner()
         try:
             data = signer.unsign_object(token)
-            
-            if str(data.get('pid')) == str(current_pid) and \
-               str(data.get('gid')) == str(current_gid) and \
-               data.get('type') == 'share_link':
+
+            if str(data.get("pid")) == str(current_pid) and \
+               str(data.get("gid")) == str(current_gid) and \
+               data.get("type") == "share_link":
                 return True
-                
+
         except (signing.BadSignature, signing.SignatureExpired):
             return False
-            
+
         return False
 
     async def disconnect(self, close_code):
+        if hasattr(self, "heartbeat_task"):
+            self.heartbeat_task.cancel()
+
+        if not getattr(self, "joined_room", False):
+            return
+
         try:
             if self.user and self.user.is_authenticated:
                 # Always remove from voice room
                 await ASYNC_REDIS.srem(voice_room_key(self.project_id), str(self.user.pk))
                 await self.channel_layer.group_send(self.room, {"type": "voice_room_update"})
-                
+
                 # Subtract 1 from their tab count
                 remaining_connections = await ASYNC_REDIS.hincrby(active_set_key(self.project_id), str(self.user.pk), -1)
-                
-                # broadcast disconnect if their last tab closed
+
+                # Broadcast disconnect if their last tab closed
                 if remaining_connections <= 0:
-                    # Clean them out of the hash entirely
                     await ASYNC_REDIS.hdel(active_set_key(self.project_id), str(self.user.pk))
                     await track_ws_connection_async(False)
                     await self.channel_layer.group_send(self.room, {"type": "users_changed"})
@@ -131,23 +159,41 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
                         {
                             "type": "broadcast.remove_awareness",
                             "user_id": str(self.user.pk),
-                            "sender": self.channel_name
-                        }
+                            "sender": self.channel_name,
+                        },
                     )
 
-                # Check if room is completely empty using HLEN (Hash Length)
+                # Check if room is completely empty and flush Redis YDoc to Postgres immediately
                 remaining_users = await ASYNC_REDIS.hlen(active_set_key(self.project_id))
                 if remaining_users == 0:
                     await ASYNC_REDIS.srem(ACTIVE_PROJECTS_SET, str(self.project_id))
+                    await database_sync_to_async(self._flush_project_to_db_sync)()
 
         except Exception as e:
             print(f"Error during disconnect cleanup: {e}")
 
-        if hasattr(self, "heartbeat_task"):
-            self.heartbeat_task.cancel()
-
         await self.channel_layer.group_discard(self.room, self.channel_name)
         await self.channel_layer.group_discard("global_connection_group", self.channel_name)
+
+    def _flush_project_to_db_sync(self):
+        """Best-effort immediate flush on room empty, keeping Redis warm and falling back to DIRTY_PROJECTS_SET."""
+        pid = self.project_id
+        lock = SYNC_REDIS.lock(persist_lock_key(pid), timeout=10, blocking_timeout=2)
+        got = lock.acquire(blocking=True)
+        if not got:
+            SYNC_REDIS.sadd(DIRTY_PROJECTS_SET, str(pid))
+            return
+        try:
+            SYNC_REDIS.srem(DIRTY_PROJECTS_SET, str(pid))
+            persist_ydoc_to_db(pid)
+        except Exception as e:
+            print(f"Error flushing project {pid} on disconnect: {e}")
+            SYNC_REDIS.sadd(DIRTY_PROJECTS_SET, str(pid))
+        finally:
+            try:
+                lock.release()
+            except Exception:
+                pass
 
     async def force_disconnect(self, event):
         self.forced_disconnect = True
@@ -165,17 +211,15 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
 
             for uid_bytes in active_user_ids:
                 uid = int(uid_bytes)
-                
                 user_data = await ASYNC_REDIS.hgetall(user_profile_key(str(uid)))
-                
                 if not user_data:
-                    continue 
+                    continue
 
                 active_users.append({
                     "id": str(uid),
-                    "email": user_data[b'email'].decode('utf-8'),
-                    "color": user_data[b'color'].decode('utf-8'),
-                    "colorLight": user_data[b'colorLight'].decode('utf-8')
+                    "email": user_data[b"email"].decode("utf-8"),
+                    "color": user_data[b"color"].decode("utf-8"),
+                    "colorLight": user_data[b"colorLight"].decode("utf-8"),
                 })
 
             await self.send_json({"type": "connection", "users": active_users})
@@ -186,55 +230,131 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
         if not text_data:
             return
 
-        if len(text_data.encode()) > settings.MAX_MESSAGE_SIZE:
-            await self.send_json({"type": "error", "message": "Message too large"})
-            return
-        
         try:
             msg = json.loads(text_data)
             mtype = msg.get("type")
         except Exception:
             return
 
+        if len(text_data.encode()) > settings.MAX_MESSAGE_SIZE:
+            await self.send_json({
+                "type": "error",
+                "code": "size_limit",
+                "message": "Update exceeds the 70 KB size limit and was not saved.",
+                "update_id": msg.get("update_id") if isinstance(msg, dict) else None,
+            })
+            return
+
         try:
             if mtype == "update":
                 update_b64 = msg.get("update_b64")
-                if not update_b64: return
-                update_bytes = base64.b64decode(update_b64)
-                await self._apply_update_to_redis_ydoc(self.project_id, update_bytes)
+                update_id = msg.get("update_id")
+                if not update_b64:
+                    return
+                try:
+                    update_bytes = base64.b64decode(update_b64)
+                except Exception:
+                    return
+
+                ok, reason = await self._apply_update_to_redis_ydoc(self.project_id, update_bytes)
+                if not ok:
+                    if reason == "size_limit":
+                        await self.send_json({
+                            "type": "error",
+                            "code": "size_limit",
+                            "message": "Project exceeds the 70 KB size limit. Recent changes cannot be saved.",
+                            "update_id": update_id,
+                        })
+                    elif reason == "poison":
+                        await self.send_json({
+                            "type": "error",
+                            "code": "invalid_update",
+                            "message": "Rejected malformed sync update; resyncing.",
+                            "update_id": update_id,
+                        })
+                        await self.close(code=4000)
+                    else:
+                        await self.send_json({
+                            "type": "error",
+                            "code": "lock_error",
+                            "message": "Server busy saving project; update will retry on sync.",
+                            "update_id": update_id,
+                        })
+                    return
+
+                if update_id is not None:
+                    await self.send_json({"type": "ack", "update_id": update_id})
+
                 await self.channel_layer.group_send(self.room, {
                     "type": "broadcast.update",
                     "update_b64": update_b64,
-                    "sender": self.channel_name
+                    "sender": self.channel_name,
                 })
 
             elif mtype == "request_sync":
-                ydoc_bytes = await self._get_or_create_ydoc_bytes()
-                
+                ydoc_bytes, sv_bytes, doc_epoch = await self._get_or_create_ydoc_bundle()
                 await self.send_json({
                     "type": "sync",
-                    "ydoc_b64": base64.b64encode(ydoc_bytes).decode()
+                    "ydoc_b64": base64.b64encode(ydoc_bytes).decode(),
+                    "sv_b64": base64.b64encode(sv_bytes).decode(),
+                    "doc_epoch": doc_epoch,
+                })
+
+            elif mtype == "sync_step1":
+                sv_b64 = msg.get("sv_b64")
+                client_epoch = msg.get("doc_epoch")
+                ydoc_bytes, server_sv, server_epoch = await self._get_or_create_ydoc_bundle()
+
+                if not sv_b64 or (client_epoch and client_epoch != server_epoch):
+                    await self.send_json({
+                        "type": "sync",
+                        "ydoc_b64": base64.b64encode(ydoc_bytes).decode(),
+                        "sv_b64": base64.b64encode(server_sv).decode(),
+                        "doc_epoch": server_epoch,
+                        "epoch_mismatch": bool(client_epoch and client_epoch != server_epoch),
+                    })
+                    return
+
+                try:
+                    client_sv = base64.b64decode(sv_b64)
+                    server_doc = YDoc()
+                    apply_update(server_doc, ydoc_bytes)
+                    missing_for_client = Y.encode_state_as_update(server_doc, client_sv)
+                except Exception:
+                    await self.send_json({
+                        "type": "sync",
+                        "ydoc_b64": base64.b64encode(ydoc_bytes).decode(),
+                        "sv_b64": base64.b64encode(server_sv).decode(),
+                        "doc_epoch": server_epoch,
+                    })
+                    return
+
+                await self.send_json({
+                    "type": "sync_step2",
+                    "update_b64": base64.b64encode(missing_for_client).decode(),
+                    "sv_b64": base64.b64encode(server_sv).decode(),
+                    "doc_epoch": server_epoch,
                 })
 
             elif mtype == "awareness":
                 update_b64 = msg.get("update_b64")
-                if not update_b64: return
+                if not update_b64:
+                    return
                 await self.channel_layer.group_send(self.room, {
                     "type": "broadcast.awareness",
                     "update_b64": update_b64,
-                    "sender": self.channel_name
+                    "sender": self.channel_name,
                 })
 
             elif mtype == "chat_message":
                 message = msg.get("message", "").strip()
-                if not message or len(message) > 1000: return
-                
-                # Fetch everything from the local cache instead of DB
+                if not message or len(message) > 1000:
+                    return
+
                 user_data = await ASYNC_REDIS.hgetall(user_profile_key(str(self.user.pk)))
-                
                 if user_data:
-                    email = user_data[b'email'].decode('utf-8')
-                    color = user_data[b'color'].decode('utf-8')
+                    email = user_data[b"email"].decode("utf-8")
+                    color = user_data[b"color"].decode("utf-8")
                 else:
                     email = "Unknown"
                     color = "#30bced"
@@ -245,7 +365,7 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
                     "user_id": str(self.user.pk),
                     "user_email": email,
                     "color": color,
-                    "timestamp": asyncio.get_event_loop().time()
+                    "timestamp": asyncio.get_event_loop().time(),
                 })
 
             elif mtype == "join_voice":
@@ -265,21 +385,23 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
                         "from_user": str(self.user.pk),
                         "target_user": target_user,
                         "signal_data": signal_data,
-                        "sender": self.channel_name
+                        "sender": self.channel_name,
                     })
 
             elif mtype == "ping":
-                await self.send(json.dumps({'type': 'pong', 'timestamp': msg.get('timestamp')}))
-            
+                await self.send(json.dumps({"type": "pong", "timestamp": msg.get("timestamp")}))
+
         except Exception as e:
             print(f"Error processing message: {e}")
 
     async def broadcast_update(self, event):
-        if event.get("sender") == self.channel_name: return
+        if event.get("sender") == self.channel_name:
+            return
         await self.send_json({"type": "update", "update_b64": event["update_b64"]})
-    
+
     async def broadcast_awareness(self, event):
-        if event.get("sender") == self.channel_name: return
+        if event.get("sender") == self.channel_name:
+            return
         await self.send_json({"type": "awareness", "update_b64": event["update_b64"]})
 
     async def broadcast_chat_message(self, event):
@@ -289,19 +411,20 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
             "user_id": event["user_id"],
             "user_email": event["user_email"],
             "color": event["color"],
-            "timestamp": event["timestamp"]
+            "timestamp": event["timestamp"],
         })
 
     async def voice_room_update(self, event):
         await self._send_voice_room_update()
 
     async def broadcast_voice_signal(self, event):
-        if event.get("sender") == self.channel_name: return
+        if event.get("sender") == self.channel_name:
+            return
         if event["target_user"] == str(self.user.pk):
             await self.send_json({
                 "type": "voice_signal",
                 "from_user": event["from_user"],
-                "signal_data": event["signal_data"]
+                "signal_data": event["signal_data"],
             })
 
     async def _send_voice_room_update(self):
@@ -313,10 +436,10 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
                 user_data = await ASYNC_REDIS.hgetall(user_profile_key(uid))
                 if user_data:
                     voice_users.append({
-                        "id": uid, 
-                        "email": user_data[b'email'].decode('utf-8')
+                        "id": uid,
+                        "email": user_data[b"email"].decode("utf-8"),
                     })
-                    
+
             await self.send_json({"type": "voice_room_update", "participants": voice_users})
         except Exception as e:
             print(f"Error sending voice room update: {e}")
@@ -331,83 +454,129 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
             return False
         return project.group.group_members.filter(id=user.id).exists()
 
+    def _load_or_init_ydoc_from_db_sync(self, project_id):
+        """Load persisted CRDT bytes/epoch from DB, or initialize a new YDoc from plain text."""
+        with transaction.atomic():
+            project = Project.objects.get(id=project_id)
+            code_obj, _ = Code.objects.select_for_update().get_or_create(project=project)
+
+            if code_obj.ydoc_state:
+                stored_bytes = bytes(code_obj.ydoc_state)
+                try:
+                    test_doc = YDoc()
+                    apply_update(test_doc, stored_bytes)
+                    epoch = code_obj.ydoc_epoch or uuid.uuid4().hex
+                    if not code_obj.ydoc_epoch:
+                        code_obj.ydoc_epoch = epoch
+                        code_obj.save(update_fields=["ydoc_epoch"])
+                    return stored_bytes, epoch, False
+                except Exception as e:
+                    print(f"Corrupt DB ydoc_state for project {project_id}, rebuilding from content: {e}")
+
+            text = code_obj.content or ""
+            new_ydoc = YDoc()
+            ytext = new_ydoc.get_text("codetext")
+            with new_ydoc.begin_transaction() as txn:
+                ytext.extend(txn, text)
+
+            new_bytes = Y.encode_state_as_update(new_ydoc)
+            epoch = uuid.uuid4().hex
+
+            if len(new_bytes) <= settings.MAX_MESSAGE_SIZE and len(text.encode("utf-8")) <= settings.MAX_MESSAGE_SIZE:
+                code_obj.ydoc_state = new_bytes
+                code_obj.ydoc_epoch = epoch
+                code_obj.save(update_fields=["ydoc_state", "ydoc_epoch"])
+
+            return new_bytes, epoch, True
+
+    def _encode_sv_from_bytes(self, ydoc_bytes: bytes) -> bytes:
+        doc = YDoc()
+        apply_update(doc, ydoc_bytes)
+        return Y.encode_state_vector(doc)
+
     async def _apply_update_to_redis_ydoc(self, project_id, update_bytes: bytes):
         key = ydoc_key(project_id)
-        lock_key = f"{key}:lock"
+        epoch_redis_key = ydoc_epoch_key(project_id)
+        lock_key = ydoc_lock_key(project_id)
 
-        # Acquire a Redis lock specific to this project
         try:
             async with ASYNC_REDIS.lock(lock_key, timeout=5, blocking_timeout=5):
                 cur = await ASYNC_REDIS.get(key)
+                if cur is None:
+                    cur, epoch, _ = await database_sync_to_async(self._load_or_init_ydoc_from_db_sync)(project_id)
+                    await ASYNC_REDIS.set(key, cur)
+                    await ASYNC_REDIS.set(epoch_redis_key, epoch)
+
                 ydoc = YDoc()
-
                 try:
-                    # Apply base state
-                    if cur: 
+                    if cur:
                         apply_update(ydoc, cur)
-                    # Apply new delta
                     apply_update(ydoc, update_bytes)
-
                 except Exception as e:
                     print(f"Poison update rejected for project {project_id}: {e}")
-                    # Boot the offending user so they resync from the healthy Redis state
-                    await self.channel_layer.group_send(
-                        self.room,
-                        {"type": "force_disconnect"}
-                    )
-                    return
-                
+                    return False, "poison"
+
                 new_bytes = Y.encode_state_as_update(ydoc)
+                text_byte_size = len(str(ydoc.get_text("codetext")).encode("utf-8"))
 
-                if len(new_bytes) > settings.MAX_MESSAGE_SIZE:
-                    print(f"Skipping update for project {project_id}: size exceeds limit")
-                    return
-                
-                # Atomically save the perfectly merged state back to Redis
+                if len(new_bytes) > settings.MAX_MESSAGE_SIZE or text_byte_size > settings.MAX_MESSAGE_SIZE:
+                    print(
+                        f"Skipping update for project {project_id}: size exceeds 70 KB cap "
+                        f"({len(new_bytes)} CRDT bytes / {text_byte_size} text bytes)"
+                    )
+                    return False, "size_limit"
+
                 await ASYNC_REDIS.set(key, new_bytes)
-
-                # Mark as dirty so celery picks up
+                if not await ASYNC_REDIS.exists(epoch_redis_key):
+                    await ASYNC_REDIS.set(epoch_redis_key, uuid.uuid4().hex)
                 await ASYNC_REDIS.sadd(DIRTY_PROJECTS_SET, str(project_id))
+                return True, None
 
         except Exception as e:
             print(f"Failed to acquire lock or write to Redis for project {project_id}: {e}")
+            return False, "lock_error"
 
     async def _heartbeat_loop(self):
         try:
             while True:
                 await asyncio.sleep(settings.HEARTBEAT_INTERVAL)
                 if self.user and self.user.is_authenticated:
-                    # Extend the TTL for another 60 seconds
-                    await ASYNC_REDIS.expire(active_set_key(self.project_id), 60)
-                    await ASYNC_REDIS.expire(voice_room_key(self.project_id), 60)
+                    await ASYNC_REDIS.expire(active_set_key(self.project_id), ACTIVE_TTL_SECONDS)
+                    await ASYNC_REDIS.expire(voice_room_key(self.project_id), ACTIVE_TTL_SECONDS)
         except asyncio.CancelledError:
             return
-    
-    async def _get_or_create_ydoc_bytes(self):
-        """Fetches the YDoc from Redis, or initializes it securely from the DB."""
-        ydoc_bytes = await ASYNC_REDIS.get(ydoc_key(self.project_id))
-        
-        if ydoc_bytes:
-            return ydoc_bytes
-            
-        # Redis is empty. Fetch the raw text from the database
-        code_obj = await database_sync_to_async(lambda: getattr(Project.objects.get(id=self.project_id), "code", None))()
-        text = code_obj.content if code_obj else ""
-        
-        # Initialize a brand new Yjs Document on the server
-        new_ydoc = YDoc()
-        ytext = new_ydoc.get_text('codetext')
-        
-        # Safely insert the database text into the server's CRDT
-        with new_ydoc.begin_transaction() as txn:
-            ytext.extend(txn, text)
-            
-        # Convert to binary update
-        new_bytes = Y.encode_state_as_update(new_ydoc)
-        
-        # Save to Redis immediately so it is permanently synchronized
-        await ASYNC_REDIS.set(ydoc_key(self.project_id), new_bytes)
 
-        await track_project_opened_async()   # tracking first opening
+    async def _get_or_create_ydoc_bundle(self):
+        """Fetches (ydoc_bytes, sv_bytes, doc_epoch) from Redis, or initializes securely under lock from DB."""
+        key = ydoc_key(self.project_id)
+        epoch_redis_key = ydoc_epoch_key(self.project_id)
 
-        return new_bytes
+        ydoc_bytes = await ASYNC_REDIS.get(key)
+        epoch_bytes = await ASYNC_REDIS.get(epoch_redis_key)
+
+        if ydoc_bytes and epoch_bytes:
+            return ydoc_bytes, self._encode_sv_from_bytes(ydoc_bytes), epoch_bytes.decode("utf-8")
+
+        async with ASYNC_REDIS.lock(ydoc_lock_key(self.project_id), timeout=10, blocking_timeout=10):
+            ydoc_bytes = await ASYNC_REDIS.get(key)
+            epoch_bytes = await ASYNC_REDIS.get(epoch_redis_key)
+
+            if ydoc_bytes and epoch_bytes:
+                return ydoc_bytes, self._encode_sv_from_bytes(ydoc_bytes), epoch_bytes.decode("utf-8")
+
+            if ydoc_bytes and not epoch_bytes:
+                epoch = uuid.uuid4().hex
+                await ASYNC_REDIS.set(epoch_redis_key, epoch)
+                await ASYNC_REDIS.sadd(DIRTY_PROJECTS_SET, str(self.project_id))
+                return ydoc_bytes, self._encode_sv_from_bytes(ydoc_bytes), epoch
+
+            new_bytes, epoch, created_fresh = await database_sync_to_async(self._load_or_init_ydoc_from_db_sync)(
+                self.project_id
+            )
+            await ASYNC_REDIS.set(key, new_bytes)
+            await ASYNC_REDIS.set(epoch_redis_key, epoch)
+
+            if created_fresh:
+                await track_project_opened_async()
+
+            return new_bytes, self._encode_sv_from_bytes(new_bytes), epoch

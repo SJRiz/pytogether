@@ -36,11 +36,12 @@ jobs:
             git pull origin main
             rm -rf frontend
 
-            # Restart and rebuild only changed containers
-            docker compose up -d --build --remove-orphans
+            # Build new images and run migrations before switching containers
+            docker compose build
+            docker compose run --rm django python3 manage.py migrate --noinput
+
+            # Restart and recreate updated containers
+            docker compose up -d --remove-orphans
 
             # Restart Nginx so it clears its IP cache and re-resolves the backend containers
             docker compose restart nginx
-
-            # Run database migrations
-            docker compose exec django python3 manage.py migrate --noinput
