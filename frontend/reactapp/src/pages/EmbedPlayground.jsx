@@ -13,9 +13,10 @@ import { Decoration, EditorView } from "@codemirror/view";
 // API
 import api from "../../axiosConfig";
 
-// Hooks
+// Hooks & Components
 import { usePyRunner } from "../hooks/usePyRunner";
 import { useLocalCanvas } from "../hooks/useLocalCanvas";
+import DisplayPane from "../components/DisplayPane";
 
 // Error line decoration
 const errorLineDeco = Decoration.line({ class: "cm-error-line" });
@@ -237,7 +238,7 @@ export default function EmbedPlayground() {
                                     setCode(originalCodeRef.current);
                                     setEditorKey(k => k + 1);
                                     runner.clearConsole();
-                                    runner.setPlotSrc(null);
+                                    runner.clearDisplay();
                                     runner.setErrorLine(null);
                                 }}
                                 className={`p-1.5 rounded-lg transition-colors ${'bg-gray-700 hover:bg-gray-600 text-gray-300'}`}
@@ -334,20 +335,16 @@ export default function EmbedPlayground() {
                                 {runner.waitingForInput && <span className="text-xs text-blue-400 animate-pulse">Waiting...</span>}
                             </div>
                             <div className="flex items-center">
-                                <button onClick={() => { runner.clearConsole(); runner.setPlotSrc(null); }} className="p-1 hover:bg-gray-700 rounded text-gray-400 hover:text-red-400" title="Clear Console">
+                                <button onClick={() => { runner.clearConsole(); runner.clearDisplay(); }} className="p-1 hover:bg-gray-700 rounded text-gray-400 hover:text-red-400" title="Clear Console">
                                     <Trash2 className="h-4 w-4" />
                                 </button>
                             </div>
                         </div>
 
                         <div ref={consoleScrollRef} className={`flex-1 p-3 md:p-4 overflow-y-auto font-mono text-xs md:text-sm space-y-1 scrollbar-hide min-h-0 ${'bg-gray-900'}`} style={{ scrollbarWidth: 'none' }}>
-                            {runner.plotSrc && (
-                                <div className="mb-3">
-                                    <img
-                                        src={runner.plotSrc}
-                                        alt="Plot"
-                                        style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', background: 'white' }}
-                                    />
+                            {runner.displayMode && (
+                                <div className="mb-3 h-72 flex items-center justify-center">
+                                    <DisplayPane runner={runner} />
                                 </div>
                             )}
 

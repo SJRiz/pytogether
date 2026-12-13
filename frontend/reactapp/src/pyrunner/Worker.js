@@ -2,15 +2,22 @@
 import * as Comlink from 'comlink';
 import { loadPyodide } from "pyodide";
 import {
-initPyodide,
-makeRunnerCallback,
-pyodideExpose,
-PyodideFatalErrorReloader
+  initPyodide,
+  makeRunnerCallback,
+  pyodideExpose,
+  PyodideFatalErrorReloader
 } from "pyodide-worker-runner";
+import { createWorkerEventReader } from "./uiChannel.js";
 
+import bridgePy from "./shims/_pytogether_bridge.py?raw";
+import pygameBridgePy from "./shims/pygame_bridge.py?raw";
+import basthonTurtleTransportPy from "./shims/basthon_turtle_transport.py?raw";
+import tkinterWebBridgePy from "./shims/tkinter_web_bridge.py?raw";
 
 const PYTHON_RUNNER_WRAPPER = `
 from python_runner import PyodideRunner
+import importlib
+import importlib.util
 import traceback
 import types
 import warnings
@@ -106,7 +113,9 @@ def custom_serialize_traceback(self, exc):
     )
     user_traceback = [
         line for line in tb_list
-        if "python_runner" not in line and "<exec>" not in line
+        if "python_runner" not in line
+        and "<exec>" not in line
+        and "/pytogether_shims/" not in line
     ]
     return {
         "text": "".join(user_traceback)
@@ -126,111 +135,307 @@ def patched_output(self, *args, **kwargs):
 
 default_runner.output = types.MethodType(patched_output, default_runner)
 
+def _has_module(name):
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError:
+        return False
+
+def _detect_special_packages(source_code):
+    from pyodide.code import find_imports
+    needed = []
+    try:
+        imports = find_imports(source_code)
+    except SyntaxError:
+        return needed
+    if "turtle" in imports and not _has_module("basthon.turtle"):
+        needed.append("basthon-turtle")
+    if "tkinter" in imports and not _has_module("tkinter_web"):
+        needed.append("tkinter-web-backend")
+    return needed
+
+def _ensure_gui_bridges():
+    if _has_module("pygame"):
+        import pygame
+        if not getattr(pygame, "_pytogether_patched", False):
+            import _pygame_bridge
+            _pygame_bridge.install_pygame_bridge()
+    if _has_module("basthon.turtle"):
+        import basthon_turtle_transport
+        basthon_turtle_transport.install_hooks()
+    if _has_module("tkinter_web"):
+        import tkinter_web_bridge
+        tkinter_web_bridge.ensure_installed()
+
+def _reset_shims():
+    if "pygame" in sys.modules and getattr(sys.modules["pygame"], "_pytogether_patched", False):
+        sys.modules["pygame"]._pytogether_reset()
+    if _has_module("basthon.turtle"):
+        import basthon_turtle_transport
+        basthon_turtle_transport.reset_run()
+    if _has_module("tkinter_web"):
+        import tkinter_web_bridge
+        tkinter_web_bridge.reset_run()
+
+def _flush_shims():
+    if _has_module("basthon.turtle"):
+        import basthon_turtle_transport
+        basthon_turtle_transport.flush_run()
+    if _has_module("tkinter_web"):
+        import tkinter_web_bridge
+        tkinter_web_bridge.flush_run()
+
 def check_entry(entry, callback):
     code_to_run = entry.input
     default_runner.set_filename("/main.py")
     default_runner.set_callback(callback)
+
+    _ensure_gui_bridges()
+    _reset_shims()
     
     try:
         result = default_runner.run(code_to_run)
+        _flush_shims()
     finally:
         sys.settrace(None)
     
     return result
 `;
 
-// TEST FUNCTION: import matplotlib.pyplot as plt; import numpy as np; x = np.linspace(0, 10, 100); plt.plot(x, np.sin(x)); plt.show()
+function installShims(pyodide) {
+  pyodide.FS.mkdirTree("/pytogether_shims");
+  pyodide.FS.writeFile("/pytogether_shims/_pytogether_bridge.py", bridgePy);
+  pyodide.FS.writeFile("/pytogether_shims/_pygame_bridge.py", pygameBridgePy);
+  pyodide.FS.writeFile("/pytogether_shims/basthon_turtle_transport.py", basthonTurtleTransportPy);
+  pyodide.FS.writeFile("/pytogether_shims/tkinter_web_bridge.py", tkinterWebBridgePy);
+
+  pyodide.runPython(`
+    import sys, importlib
+    if "/pytogether_shims" not in sys.path:
+        sys.path.insert(0, "/pytogether_shims")
+    importlib.invalidate_caches()
+  `);
+}
+
+let frameCanvas = null;
+let frameCtx = null;
+let frameImageData = null;
+
+function createBridgeForRun(extras, uiCallback, uiMeta) {
+  const reader = createWorkerEventReader(
+    uiMeta?.sab || null,
+    uiMeta?.runId || null,
+    extras.interruptBuffer || null
+  );
+  const pendingUi = new Set();
+
+  const enqueueUi = (payload, transferables) => {
+    if (!uiCallback) return;
+    const msg = transferables ? Comlink.transfer(payload, transferables) : payload;
+    try {
+      const p = Promise.resolve(uiCallback(msg))
+        .catch(() => {})
+        .finally(() => pendingUi.delete(p));
+      pendingUi.add(p);
+    } catch (err) {
+      console.error("Failed to dispatch UI callback:", err);
+    }
+  };
+
+  return {
+    flushUi() {
+      return Promise.all([...pendingUi]);
+    },
+    isInterrupted() {
+      return reader.isInterrupted();
+    },
+    pollEvents(waitMs) {
+      const events = reader.pollEvents(waitMs, (ms) => extras.syncSleep(ms));
+      return JSON.stringify(events);
+    },
+    getMouseState() {
+      const state = reader.getMouseState();
+      return state ? JSON.stringify(state) : "";
+    },
+    sleepMs(ms) {
+      if (ms <= 0) return;
+      if (uiMeta?.sab) {
+        reader.sleep(ms);
+        return;
+      }
+      extras.syncSleep(ms);
+    },
+    sendUi(jsonStr) {
+      if (!uiCallback) return;
+      try {
+        enqueueUi(JSON.parse(jsonStr));
+      } catch (err) {
+        console.error("Failed to send UI payload:", err);
+      }
+    },
+    sendFrame(width, height, pyBytesProxy) {
+      if (!uiCallback) {
+        if (typeof pyBytesProxy?.destroy === "function") pyBytesProxy.destroy();
+        return;
+      }
+      let bufView = null;
+      try {
+        bufView = pyBytesProxy.getBuffer("u8clamped");
+        if (typeof OffscreenCanvas !== "undefined") {
+          if (!frameCanvas || frameCanvas.width !== width || frameCanvas.height !== height) {
+            frameCanvas = new OffscreenCanvas(width, height);
+            frameCtx = frameCanvas.getContext("2d");
+            frameImageData = frameCtx.createImageData(width, height);
+          }
+          frameImageData.data.set(bufView.data);
+          frameCtx.putImageData(frameImageData, 0, 0);
+          const bitmap = frameCanvas.transferToImageBitmap();
+          enqueueUi({ kind: "pygame_frame", width, height, bitmap }, [bitmap]);
+        } else {
+          const copy = new Uint8Array(bufView.data.length);
+          copy.set(bufView.data);
+          enqueueUi({ kind: "pygame_frame_rgba", width, height, buffer: copy.buffer }, [copy.buffer]);
+        }
+      } finally {
+        if (bufView) bufView.release();
+        if (typeof pyBytesProxy?.destroy === "function") pyBytesProxy.destroy();
+      }
+    },
+  };
+}
 
 const reloader = new PyodideFatalErrorReloader(async () => {
-console.log("Loading Pyodide from jsDelivr CDN...");
-const pyodide = await loadPyodide({
+  console.log("Loading Pyodide from jsDelivr CDN...");
+  const pyodide = await loadPyodide({
     indexURL: "https://cdn.jsdelivr.net/pyodide/v0.29.0/full/"
-});
+  });
 
-await initPyodide(pyodide);
+  await initPyodide(pyodide);
 
-console.log("Loading micropip...");
-await pyodide.loadPackage("micropip");
-const micropip = pyodide.pyimport("micropip");
+  console.log("Loading micropip...");
+  await pyodide.loadPackage("micropip");
+  const micropip = pyodide.pyimport("micropip");
 
-console.log("Installing python_runner...");
-await micropip.install("python_runner");
+  console.log("Installing python_runner...");
+  await micropip.install("python_runner");
 
-console.log("Installing colorama...");
-await micropip.install("colorama");
+  console.log("Installing colorama...");
+  await micropip.install("colorama");
 
-console.log("Installing matplotlib...");
-await micropip.install("matplotlib");
+  console.log("Installing matplotlib...");
+  await micropip.install("matplotlib");
 
-console.log("Installing Pillow for GIF support...");
-await micropip.install("Pillow");
+  console.log("Installing Pillow for GIF support...");
+  await micropip.install("Pillow");
 
-console.log("Setting Matplotlib backend to 'Agg'...");
-pyodide.runPython(`
+  console.log("Setting Matplotlib backend to 'Agg'...");
+  pyodide.runPython(`
     import matplotlib
     matplotlib.use('Agg')
-`);
-console.log("Patching urllib with whitelist...");
+  `);
 
-console.log("Installing pandas...");
-await micropip.install("pandas");
+  console.log("Installing pandas...");
+  await micropip.install("pandas");
 
-console.log("Installing scipy...");
-await micropip.install("scipy");
+  console.log("Installing scipy...");
+  await micropip.install("scipy");
 
-console.log("Installing numpy...");
-await micropip.install("numpy");
+  console.log("Installing numpy...");
+  await micropip.install("numpy");
 
-console.log("Installing pyodide-http...");
-await micropip.install("pyodide-http");
+  console.log("Installing pyodide-http...");
+  await micropip.install("pyodide-http");
 
-pyodide.runPython(`
+  pyodide.runPython(`
     import pyodide_http
     pyodide_http.patch_all()
-`);
+  `);
 
-pyodide.runPython(PYTHON_RUNNER_WRAPPER);
+  installShims(pyodide);
+  pyodide.runPython(PYTHON_RUNNER_WRAPPER);
 
-console.log("Installation complete.");
-return pyodide;
+  console.log("Installation complete.");
+  return pyodide;
 });
 
 async function init() {
-await reloader.withPyodide(async (pyodide) => {
+  await reloader.withPyodide(async () => {
     console.log("Pyodide worker initialized.");
-});
+  });
 }
 
-
 const runCode = pyodideExpose(
-async function (extras, entry, outputCallback, inputCallback) {
+  async function (extras, entry, outputCallback, inputCallback, uiCallback, uiMeta) {
     let outputPromise;
     const callback = makeRunnerCallback(extras, {
-    input: () => inputCallback(),
-    output: (parts) => {
+      input: () => inputCallback(),
+      output: (parts) => {
         outputPromise = outputCallback(parts);
-    },
+      },
     });
+
+    globalThis.__pytogetherBridge = createBridgeForRun(extras, uiCallback, uiMeta);
 
     return await reloader.withPyodide(async (pyodide) => {
-    const pyodide_worker_runner = pyodide.pyimport("pyodide_worker_runner");
-    try {
-        await pyodide_worker_runner.install_imports(entry.input);
-    } catch (e) {
+      if (extras.interruptBuffer) {
+        pyodide.setInterruptBuffer(extras.interruptBuffer);
+      }
+
+      const detectSpecial = pyodide.globals.get("_detect_special_packages");
+      const specialPkgsProxy = detectSpecial(entry.input);
+      const specialPkgs = specialPkgsProxy?.toJs ? specialPkgsProxy.toJs() : [];
+      if (typeof specialPkgsProxy?.destroy === "function") specialPkgsProxy.destroy();
+
+      if (specialPkgs.length > 0) {
+        const micropip = pyodide.pyimport("micropip");
+        try {
+          for (const pkg of specialPkgs) {
+            outputCallback([{ type: "system", text: `Installing ${pkg} (first run only)...` }]);
+            await micropip.install(pkg);
+          }
+          pyodide.runPython("import importlib; importlib.invalidate_caches()");
+        } finally {
+          if (typeof micropip?.destroy === "function") micropip.destroy();
+        }
+      }
+
+      const ensureGuiBridges = pyodide.globals.get("_ensure_gui_bridges");
+      ensureGuiBridges();
+
+      const pyodide_worker_runner = pyodide.pyimport("pyodide_worker_runner");
+      try {
+        await pyodide_worker_runner.install_imports(
+          entry.input,
+          (eventType, data) => {
+            if (eventType === "loading_one") {
+              const pkg = typeof data?.get === "function" ? data.get("package") : data?.package;
+              if (pkg === "pygame-ce") {
+                outputCallback([{ type: "system", text: "Installing pygame-ce (first run only)..." }]);
+              }
+            }
+          }
+        );
+      } catch (e) {
         console.error("Failed to install imports:", e);
-    }
+      }
 
-    const check_entry = pyodide.globals.get("check_entry");
-    
-    const result = check_entry(entry, callback);
+      const check_entry = pyodide.globals.get("check_entry");
 
-    await outputPromise;
-    if (result && typeof result.toJs === 'function') {
-        return result.toJs({ dict_converter: Object.fromEntries });
-    }
-    return result;
+      try {
+        const result = check_entry(entry, callback);
+        await outputPromise;
+        await globalThis.__pytogetherBridge.flushUi();
+        if (result && typeof result.toJs === "function") {
+          return result.toJs({ dict_converter: Object.fromEntries });
+        }
+        return result;
+      } finally {
+        if (extras.interruptBuffer) {
+          pyodide.setInterruptBuffer(undefined);
+        }
+      }
     });
-},
+  }
 );
 
 Comlink.expose({ init, runCode });

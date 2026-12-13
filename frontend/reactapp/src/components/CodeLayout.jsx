@@ -31,7 +31,8 @@ export default function CodeLayout({
   onDownloadOption,
 
   // Custom logic
-  onClearPlot
+  onClearPlot,
+  displayTitle = "Plot"
 }) {
   const [consoleWidth, setConsoleWidth] = useState(384);
   const [bottomPaneHeight, setBottomPaneHeight] = useState(400);
@@ -394,7 +395,7 @@ export default function CodeLayout({
                     <span className="absolute top-0 right-0 h-2 w-2 rounded-full bg-red-500 border border-gray-800 transform translate-x-1/4 -translate-y-1/4"></span>
                   )}
                 </button>
-                <button onClick={() => { setShowPlot(!showPlot); if (!showPlot) setShowChat(false); }} className={`p-1 hover:bg-gray-700 rounded ${showPlot ? 'text-blue-400' : 'text-gray-400'}`} title={showPlot ? 'Hide Plot' : 'Show Plot'}>
+                <button onClick={() => { setShowPlot(!showPlot); if (!showPlot) setShowChat(false); }} className={`p-1 hover:bg-gray-700 rounded ${showPlot ? 'text-blue-400' : 'text-gray-400'}`} title={showPlot ? `Hide ${displayTitle}` : `Show ${displayTitle}`}>
                   <Eye className="h-4 w-4" />
                 </button>
                 <button onClick={onClearConsole} className="p-1 hover:bg-gray-700 rounded text-gray-400 hover:text-red-400" title="Clear Console">
@@ -433,11 +434,11 @@ export default function CodeLayout({
                   />
                 )}
                 <div className="bg-gray-800 px-3 md:px-4 py-2 border-b border-gray-700 flex items-center justify-between">
-                  <div className="flex items-center space-x-2"><Eye className="h-4 w-4 text-gray-400" /><h2 className="text-xs md:text-sm font-medium text-gray-300">Plot</h2></div>
-                  <button onClick={() => { setShowPlot(false); if (onClearPlot) onClearPlot(); }} className="p-1 hover:bg-gray-700 rounded" title="Close Plot"><X className="h-4 w-4 text-gray-400" /></button>
+                  <div className="flex items-center space-x-2"><Eye className="h-4 w-4 text-gray-400" /><h2 className="text-xs md:text-sm font-medium text-gray-300">{displayTitle}</h2></div>
+                  <button onClick={() => { setShowPlot(false); if (onClearPlot) onClearPlot(); }} className="p-1 hover:bg-gray-700 rounded" title={`Close ${displayTitle}`}><X className="h-4 w-4 text-gray-400" /></button>
                 </div>
-                <div className="flex-1 p-2 md:p-3 overflow-y-auto bg-gray-900 flex items-center justify-center">
-                  {plotContent || <div className="text-gray-500 italic text-xs">Plots will appear here...</div>}
+                <div className="flex-1 p-2 md:p-3 overflow-auto bg-gray-900 flex items-center justify-center min-h-0">
+                  {plotContent || <div className="text-gray-500 italic text-xs">Visual output will appear here...</div>}
                 </div>
               </div>
             )}
