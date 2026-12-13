@@ -79,7 +79,7 @@ html.embedded .tkw-input {
 """
 
 _TKWEB_EXTRA_JS = """
-// PyTogether enhancements: accessible resize grips, fit-to-pane, titlebar dblclick toggle
+// PyTogether enhancements: accessible resize grips and titlebar dblclick toggle
 (function () {
   const desk = document.getElementById("desktop");
   const labelHandles = (root) => {
@@ -99,20 +99,6 @@ _TKWEB_EXTRA_JS = """
   if (desk) {
     labelHandles(desk);
     new MutationObserver(() => labelHandles(desk)).observe(desk, { childList: true, subtree: true });
-  }
-
-  function findTargetWin() {
-    if (!window.tkweb || !window.tkweb.apps) return null;
-    let best = null;
-    for (const app of window.tkweb.apps.values()) {
-      for (const win of app.windows.values()) {
-        if (!win.desc || win.desc.overrideredirect || win.desc.menu) continue;
-        if (win.el.classList.contains("withdrawn") || win.el.classList.contains("iconic")) continue;
-        best = win;
-        if (win.el.classList.contains("active")) return win;
-      }
-    }
-    return best;
   }
 
   function fitWinToPane(win, toggle) {
@@ -174,12 +160,6 @@ _TKWEB_EXTRA_JS = """
           return;
         }
       }
-    }
-  });
-
-  window.addEventListener("message", (e) => {
-    if (e.data && e.data.source === "pytogether-tkweb" && e.data.type === "fit") {
-      fitWinToPane(findTargetWin(), false);
     }
   });
 })();
