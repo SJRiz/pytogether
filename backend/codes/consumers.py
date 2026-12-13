@@ -41,6 +41,16 @@ from utils.daily_logger import (
 User = get_user_model()
 ACTIVE_TTL_SECONDS = 90
 
+# Atomic decrement so an F5 refresh doesn't get deleted by the closing socket's cleanup
+DECR_OR_HDEL_LUA = """
+local val = redis.call('HINCRBY', KEYS[1], ARGV[1], -1)
+if val <= 0 then
+    redis.call('HDEL', KEYS[1], ARGV[1])
+    return 0
+end
+return val
+"""
+
 
 class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
 
@@ -54,6 +64,8 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
         self.user = self.scope.get("user")
 
         if not self.user or not self.user.is_authenticated:
+            # Accept first so Daphne sends the 4001 close frame instead of HTTP 403 (1006)
+            await self.accept()
             await self.close(code=4001)
             return
 
@@ -66,6 +78,7 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
 
             if not self._validate_share_token(share_token, self.group_id, self.project_id):
                 print(f"Connection rejected: User {self.user.email} is not a member and invalid token.")
+                await self.accept()
                 await self.close(code=4003)
                 return
 
@@ -101,7 +114,7 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
         await track_max_room_async(room_users)
         await track_max_active_rooms_async()
 
-        # Send Initial YJS Sync (with state vector + epoch so reconnecting clients can diff without duplication)
+        # Send initial sync (with state vector + epoch so reconnecting clients can diff cleanly)
         ydoc_bytes, sv_bytes, doc_epoch = await self._get_or_create_ydoc_bundle()
 
         await self.send_json({
@@ -146,12 +159,13 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
                 await ASYNC_REDIS.srem(voice_room_key(self.project_id), str(self.user.pk))
                 await self.channel_layer.group_send(self.room, {"type": "voice_room_update"})
 
-                # Subtract 1 from their tab count
-                remaining_connections = await ASYNC_REDIS.hincrby(active_set_key(self.project_id), str(self.user.pk), -1)
+                # Subtract 1 from their tab count atomically
+                remaining_connections = int(await ASYNC_REDIS.eval(
+                    DECR_OR_HDEL_LUA, 1, active_set_key(self.project_id), str(self.user.pk)
+                ))
 
                 # Broadcast disconnect if their last tab closed
                 if remaining_connections <= 0:
-                    await ASYNC_REDIS.hdel(active_set_key(self.project_id), str(self.user.pk))
                     await track_ws_connection_async(False)
                     await self.channel_layer.group_send(self.room, {"type": "users_changed"})
                     await self.channel_layer.group_send(
@@ -163,7 +177,7 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
                         },
                     )
 
-                # Check if room is completely empty and flush Redis YDoc to Postgres immediately
+                # Flush Redis to Postgres right away if the room is empty
                 remaining_users = await ASYNC_REDIS.hlen(active_set_key(self.project_id))
                 if remaining_users == 0:
                     await ASYNC_REDIS.srem(ACTIVE_PROJECTS_SET, str(self.project_id))
@@ -176,7 +190,7 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
         await self.channel_layer.group_discard("global_connection_group", self.channel_name)
 
     def _flush_project_to_db_sync(self):
-        """Best-effort immediate flush on room empty, keeping Redis warm and falling back to DIRTY_PROJECTS_SET."""
+        # Best-effort immediate flush on room empty, keeping Redis warm
         pid = self.project_id
         lock = SYNC_REDIS.lock(persist_lock_key(pid), timeout=10, blocking_timeout=2)
         got = lock.acquire(blocking=True)
@@ -455,7 +469,7 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
         return project.group.group_members.filter(id=user.id).exists()
 
     def _load_or_init_ydoc_from_db_sync(self, project_id):
-        """Load persisted CRDT bytes/epoch from DB, or initialize a new YDoc from plain text."""
+        # Load CRDT bytes/epoch from DB, or initialize a new YDoc from plain text
         with transaction.atomic():
             project = Project.objects.get(id=project_id)
             code_obj, _ = Code.objects.select_for_update().get_or_create(project=project)
@@ -547,7 +561,7 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
             return
 
     async def _get_or_create_ydoc_bundle(self):
-        """Fetches (ydoc_bytes, sv_bytes, doc_epoch) from Redis, or initializes securely under lock from DB."""
+        # Fetch (ydoc_bytes, sv_bytes, doc_epoch) from Redis, or initialize under lock from DB
         key = ydoc_key(self.project_id)
         epoch_redis_key = ydoc_epoch_key(self.project_id)
 

@@ -20,13 +20,13 @@ def ydoc_key(project_id):
     return f"project_ydoc:{project_id}"     # contains the ydoc bytes for a specific project
 
 def ydoc_epoch_key(project_id):
-    return f"project_ydoc_epoch:{project_id}"  # lineage identifier for the active YDoc history
+    return f"project_ydoc_epoch:{project_id}"  # tracks current YDoc history lineage
 
 def ydoc_lock_key(project_id):
-    return f"project_ydoc:{project_id}:lock"   # lock serializing YDoc mutations/init in Redis
+    return f"project_ydoc:{project_id}:lock"   # lock for YDoc edits/init in Redis
 
 def persist_lock_key(project_id):
-    return f"lock:project_persist:{project_id}"  # lock serializing DB persistence per project
+    return f"lock:project_persist:{project_id}"  # lock for DB saves per project
 
 def active_set_key(project_id):
     return f"project_active:{project_id}"   # list of all user ids currently in a room
@@ -53,7 +53,7 @@ def persist_ydoc_to_db(project_id):
         t = ydoc.get_text("codetext")
         text = str(t)
 
-        # Enforce the 70 KB size cap on both plain text and binary YDoc state
+        # Enforce the 70 KB cap on both plain text and binary YDoc state
         byte_size = len(text.encode("utf-8"))
         ydoc_byte_size = len(bytes_val)
         print(f"YDoc size: {byte_size} bytes (CRDT: {ydoc_byte_size} bytes)")

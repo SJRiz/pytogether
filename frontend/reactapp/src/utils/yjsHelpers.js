@@ -2,10 +2,7 @@ import * as Y from 'yjs';
 
 const B64_CHUNK_SIZE = 0x8000;
 
-/**
- * Convert a Uint8Array to base64 in fixed-size chunks so large Y.js updates
- * never trigger Function.prototype.apply stack overflow.
- */
+// Chunked base64 conversion avoids Function.prototype.apply stack overflows on large updates
 export function uint8ToBase64(bytes) {
   if (!bytes || bytes.length === 0) return '';
   const chunks = [];
@@ -16,9 +13,6 @@ export function uint8ToBase64(bytes) {
   return btoa(chunks.join(''));
 }
 
-/**
- * Decode a base64 string into a Uint8Array.
- */
 export function base64ToUint8(b64) {
   if (!b64) return new Uint8Array(0);
   const bin = atob(b64);
@@ -30,27 +24,18 @@ export function base64ToUint8(b64) {
   return out;
 }
 
-/**
- * Returns true if a Y.js binary update carries no state changes
- * (empty buffer or canonical 2-byte lib0 empty update [0, 0]).
- */
+// lib0 v1 empty updates are either 0 bytes or [0, 0]
 export function isEmptyYjsUpdate(bytes) {
   if (!bytes || bytes.byteLength === 0) return true;
   return bytes.byteLength === 2 && bytes[0] === 0 && bytes[1] === 0;
 }
 
-/**
- * Merge a non-empty list of Y.js binary updates into one update.
- */
 export function mergePendingUpdates(updates) {
   if (!updates || updates.length === 0) return null;
   if (updates.length === 1) return updates[0];
   return Y.mergeUpdates(updates);
 }
 
-/**
- * Check whether a JWT access token is missing, malformed, or expiring within skewSeconds.
- */
 export function isJwtExpiringSoon(token, skewSeconds = 120, nowMs = Date.now()) {
   if (!token || typeof token !== 'string') return true;
   const parts = token.split('.');
@@ -67,10 +52,7 @@ export function isJwtExpiringSoon(token, skewSeconds = 120, nowMs = Date.now()) 
   }
 }
 
-/**
- * Apply a minimal common-prefix/suffix text replacement to a Y.Doc's codetext
- * when recovering unsynced offline edits across a rare server epoch reset.
- */
+// Apply minimal prefix/suffix diff when recovering unsynced text across a server epoch reset
 export function applyTextReplacement(ydoc, targetText, origin = 'epoch-recovery') {
   const ytext = ydoc.getText('codetext');
   const current = ytext.toString();
@@ -107,10 +89,7 @@ export function applyTextReplacement(ydoc, targetText, origin = 'epoch-recovery'
   return true;
 }
 
-/**
- * Reconcile a server sync / sync_step2 payload against the client Y.Doc using
- * epoch verification and bidirectional Y.js state-vector diffing.
- */
+// Merge server state if epoch matches, otherwise flag epoch replacement so text isn't duplicated
 export function reconcileServerSync({
   ydoc,
   currentEpoch,

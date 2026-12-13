@@ -21,6 +21,7 @@ import { Awareness, encodeAwarenessUpdate, applyAwarenessUpdate } from 'y-protoc
 import { throttle } from "lodash";
 
 // API
+import axios from "axios";
 import api from "../../axiosConfig";
 
 // Hooks & Components
@@ -29,7 +30,13 @@ import { ShareModal } from "../components/Modals/ShareModal";
 import { usePyRunner } from "../hooks/usePyRunner";
 import { useVoiceChat } from "../hooks/useVoiceChat";
 import { useSharedCanvas } from "../hooks/useSharedCanvas";
-import { loadPersistedYDoc, savePersistedYDoc, clearPersistedYDoc } from "../utils/ydocStorage";
+import {
+  loadPersistedYDoc,
+  savePersistedYDoc,
+  clearPersistedYDoc,
+  saveEmergencyLocalBackup,
+  clearEmergencyLocalBackup,
+} from "../utils/ydocStorage";
 import {
   uint8ToBase64,
   base64ToUint8,
@@ -134,10 +141,11 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
 
   const editorViewRef = useRef(null);
   const lastPingRef = useRef(null);
-  const lastPongRef = useRef(null);
+  const unansweredPingSinceRef = useRef(null);
   const reconnectTimerRef = useRef(null);
   const reconnectAttemptRef = useRef(0);
   const connectRef = useRef(null);
+  const connectSeqRef = useRef(0);
   const isUnmountingRef = useRef(false);
   const isSyncedRef = useRef(false);
   const docEpochRef = useRef(null);
@@ -422,11 +430,23 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
           runnerRef.current.setErrorLine(null);
         }
 
-        // If user edited (e.g. trimmed text) back under 70 KB, allow sync attempts again
+        // If user edited back under 70 KB, request a state-vector sync so rejected edits aren't missed
         if (sizeLimitBlockedRef.current) {
           const encodedBytes = Y.encodeStateAsUpdate(ydoc).byteLength;
           if (encodedBytes <= MAX_DOC_BYTES) {
             sizeLimitBlockedRef.current = false;
+            const openWs = wsRef.current;
+            if (openWs && openWs.readyState === WebSocket.OPEN && isSyncedRef.current) {
+              setTimeout(() => {
+                if (openWs.readyState === WebSocket.OPEN && ydocRef.current) {
+                  openWs.send(JSON.stringify({
+                    type: 'sync_step1',
+                    sv_b64: uint8ToBase64(Y.encodeStateVector(ydocRef.current)),
+                    doc_epoch: docEpochRef.current,
+                  }));
+                }
+              }, 250);
+            }
           }
         }
 
@@ -561,25 +581,34 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       return `${wsProtocol}//${wsHost}/ws/groups/${groupId}/projects/${projectId}/code/${tokenParam}`;
     };
 
-    const ensureFreshToken = async () => {
-      let activeToken = sessionStorage.getItem("access_token");
-      if (isJwtExpiringSoon(activeToken, 120)) {
-        try {
-          const res = await api.post("/api/auth/token/refresh/");
-          if (res.data?.access) {
-            activeToken = res.data.access;
-            sessionStorage.setItem("access_token", activeToken);
-            api.defaults.headers.common['Authorization'] = `Bearer ${activeToken}`;
-          }
-        } catch (err) {
-          console.warn("Access token refresh before WS connect failed:", err);
+    const refreshAccessTokenQuietly = async () => {
+      try {
+        // Bypass api interceptors so a network blip doesn't trigger the global System Offline screen
+        const baseURL = import.meta.env.VITE_API_BASE_URL || '';
+        const res = await axios.post(`${baseURL}/api/auth/token/refresh/`, {}, { withCredentials: true });
+        if (res.data?.access) {
+          sessionStorage.setItem("access_token", res.data.access);
+          api.defaults.headers.common['Authorization'] = `Bearer ${res.data.access}`;
+          return res.data.access;
         }
+      } catch (err) {
+        console.warn("Access token refresh failed:", err);
+      }
+      return null;
+    };
+
+    const ensureFreshToken = async () => {
+      const activeToken = sessionStorage.getItem("access_token");
+      if (isJwtExpiringSoon(activeToken, 120)) {
+        const refreshed = await refreshAccessTokenQuietly();
+        if (refreshed) return refreshed;
       }
       return activeToken;
     };
 
     const connect = async () => {
       if (isUnmountingRef.current) return;
+      const myConnectSeq = ++connectSeqRef.current;
 
       if (wsRef.current) {
         const prev = wsRef.current;
@@ -597,22 +626,18 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       }
 
       const activeToken = await ensureFreshToken();
-      if (isUnmountingRef.current) return;
+      if (isUnmountingRef.current || myConnectSeq !== connectSeqRef.current) return;
 
       const ws = new WebSocket(buildWsUrl(activeToken));
       wsRef.current = ws;
 
       ws.onopen = () => {
-        if (isUnmountingRef.current) {
+        if (isUnmountingRef.current || ws !== wsRef.current) {
           ws.close();
           return;
         }
         console.log('WebSocket connected');
-        lastPongRef.current = Date.now();
-        reconnectAttemptRef.current = 0;
-        setReconnectAttempt(0);
-        setIsConnected(true);
-        setConnectionStatus('connected');
+        unansweredPingSinceRef.current = null;
 
         if (voiceRef.current?.inVoiceCall) {
           try {
@@ -622,14 +647,29 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
           }
         }
 
+        let lastTickAt = Date.now();
         pinger = setInterval(() => {
-          if (ws.readyState !== WebSocket.OPEN) return;
-          if (lastPongRef.current && Date.now() - lastPongRef.current > PONG_TIMEOUT_MS) {
+          if (ws !== wsRef.current || ws.readyState !== WebSocket.OPEN) return;
+          const now = Date.now();
+          const throttled = (now - lastTickAt) > PING_INTERVAL_MS * 2.5;
+          lastTickAt = now;
+
+          // If Chrome throttled this background tab, send a fresh probe instead of dropping a healthy socket
+          if (throttled) {
+            unansweredPingSinceRef.current = null;
+          } else if (
+            unansweredPingSinceRef.current !== null &&
+            now - unansweredPingSinceRef.current > PONG_TIMEOUT_MS
+          ) {
             console.warn('WebSocket pong timeout — closing half-open socket to reconnect');
             ws.close();
             return;
           }
-          lastPingRef.current = Date.now();
+
+          lastPingRef.current = now;
+          if (unansweredPingSinceRef.current === null) {
+            unansweredPingSinceRef.current = now;
+          }
           try {
             ws.send(JSON.stringify({ type: 'ping', timestamp: lastPingRef.current }));
           } catch {
@@ -639,6 +679,8 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       };
 
       ws.onmessage = (event) => {
+        if (ws !== wsRef.current) return;
+        unansweredPingSinceRef.current = null;
         try {
           const data = JSON.parse(event.data);
           switch (data.type) {
@@ -670,6 +712,10 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
             case 'sync':
             case 'sync_step2': {
               authRetryUsedRef.current = false;
+              reconnectAttemptRef.current = 0;
+              setReconnectAttempt(0);
+              setIsConnected(true);
+              setConnectionStatus('connected');
               const ydoc = ydocRef.current;
               if (!ydoc) break;
 
@@ -806,7 +852,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
             case 'connection':
               authRetryUsedRef.current = false;
               if (data.users && awarenessRef.current) {
-                const me = data.users.find(u => u.id === myUserId);
+                const me = data.users.find(u => String(u.id) === String(myUserId));
                 if (me) {
                   awarenessRef.current.setLocalStateField("user", {
                     id: me.id,
@@ -834,7 +880,6 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
               break;
 
             case 'pong':
-              lastPongRef.current = Date.now();
               if (lastPingRef.current && data.timestamp === lastPingRef.current) {
                 const newLatency = Date.now() - lastPingRef.current;
                 setLatency(newLatency);
@@ -847,11 +892,13 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       };
 
       ws.onerror = (error) => {
+        if (ws !== wsRef.current) return;
         console.error('WebSocket error:', error);
         setIsConnected(false);
       };
 
       ws.onclose = async (event) => {
+        if (ws !== wsRef.current) return;
         console.log('Disconnected. Code:', event.code);
         if (pinger) {
           clearInterval(pinger);
@@ -889,16 +936,10 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         if (event.code === 4001) {
           if (!authRetryUsedRef.current) {
             authRetryUsedRef.current = true;
-            try {
-              const res = await api.post("/api/auth/token/refresh/");
-              if (res.data?.access) {
-                sessionStorage.setItem("access_token", res.data.access);
-                api.defaults.headers.common['Authorization'] = `Bearer ${res.data.access}`;
-                scheduleReconnect();
-                return;
-              }
-            } catch {
-              // Refresh failed — fall through to terminal redirect
+            const refreshed = await refreshAccessTokenQuietly();
+            if (refreshed) {
+              scheduleReconnect();
+              return;
             }
           }
           await clearPersistedYDoc(projectId);
@@ -925,7 +966,11 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
 
     const handleVisibilityOrPageHide = (event) => {
       if (event?.type === 'pagehide' || document.visibilityState === 'hidden') {
-        if (hasUnsyncedEditsRef.current) {
+        if (hasUnsyncedEditsRef.current && ydocRef.current) {
+          saveEmergencyLocalBackup(projectId, {
+            state: Y.encodeStateAsUpdate(ydocRef.current),
+            docEpoch: docEpochRef.current,
+          });
           scheduleIdbSave(true, true);
         }
       }
@@ -978,13 +1023,20 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         idbSaveTimerRef.current = null;
       }
 
-      // Persist any unsaved local work to IndexedDB and attempt final flush on unmount
+      // Persist any unsaved local work before unmounting
       if (hasUnsyncedEditsRef.current && ydocRef.current) {
+        const encoded = Y.encodeStateAsUpdate(ydocRef.current);
+        saveEmergencyLocalBackup(projectId, {
+          state: encoded,
+          docEpoch: docEpochRef.current,
+        });
         savePersistedYDoc(projectId, {
-          state: Y.encodeStateAsUpdate(ydocRef.current),
+          state: encoded,
           docEpoch: docEpochRef.current,
           unsynced: true,
         });
+      } else {
+        clearEmergencyLocalBackup(projectId);
       }
       flushUpdates();
 
