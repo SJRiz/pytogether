@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { X } from "lucide-react";
+import { Maximize2, X } from "lucide-react";
 
 function getCanvasCoords(canvas, clientX, clientY, logicalWidth, logicalHeight) {
   const rect = canvas.getBoundingClientRect();
@@ -70,7 +70,7 @@ function PygameView({ state, runner }) {
   };
 
   return (
-    <div className="flex flex-col items-center justify-center w-full h-full gap-1.5 select-none">
+    <div className="flex flex-col items-center justify-center w-full h-full min-w-0 min-h-0 gap-1.5 select-none">
       <div className="w-full flex items-center justify-between px-2 py-1 bg-gray-800 border border-gray-700 rounded text-xs text-gray-300">
         <span className="truncate font-medium">{state.caption || "Pygame Window"}</span>
         <div className="flex items-center gap-2 flex-shrink-0">
@@ -89,7 +89,7 @@ function PygameView({ state, runner }) {
           )}
         </div>
       </div>
-      <div className="flex-1 min-h-0 w-full flex items-center justify-center">
+      <div className="flex-1 min-w-0 min-h-0 w-full flex items-center justify-center">
         <canvas
           ref={canvasRef}
           width={width}
@@ -177,8 +177,8 @@ function BasthonTurtleView({ state, runner }) {
   }, [state.sessionId, registerTurtleHandler, sendUiEvent]);
 
   return (
-    <div className="flex flex-col w-full h-full gap-1.5 select-none">
-      <div className="w-full flex items-center justify-between px-2 py-1 bg-gray-800 border border-gray-700 rounded text-xs text-gray-300">
+    <div className="flex flex-col w-full h-full min-w-0 min-h-0 gap-1.5 select-none">
+      <div className="w-full min-w-0 flex items-center justify-between px-2 py-1 bg-gray-800 border border-gray-700 rounded text-xs text-gray-300">
         <span className="truncate font-medium">{state.title || "Basthon Turtle"}</span>
         {isRunning && (
           <button
@@ -191,7 +191,7 @@ function BasthonTurtleView({ state, runner }) {
           </button>
         )}
       </div>
-      <div className="flex-1 min-h-0 w-full rounded border border-gray-700 overflow-hidden bg-white">
+      <div className="flex-1 min-w-0 min-h-0 w-full rounded border border-gray-700 overflow-hidden bg-white">
         <iframe
           key={state.sessionId}
           ref={iframeRef}
@@ -271,22 +271,41 @@ function TkinterWebView({ state, runner }) {
     }
   };
 
+  const handleFitWindow = () => {
+    const win = iframeRef.current?.contentWindow;
+    if (win) {
+      win.postMessage({ source: "pytogether-tkweb", type: "fit" }, "*");
+    }
+  };
+
   return (
-    <div className="flex flex-col w-full h-full gap-1.5">
-      <div className="w-full flex items-center justify-between px-2 py-1 bg-gray-800 border border-gray-700 rounded text-xs text-gray-300 select-none">
+    <div className="flex flex-col w-full h-full min-w-0 min-h-0 gap-1.5">
+      <div className="w-full min-w-0 flex items-center justify-between px-2 py-1 bg-gray-800 border border-gray-700 rounded text-xs text-gray-300 select-none">
         <span className="truncate font-medium">Tkinter (tkinter-web-backend)</span>
-        {isRunning && !state.closed && (
-          <button
-            type="button"
-            onClick={() => sendUiEvent({ type: "quit" })}
-            className="p-0.5 hover:bg-gray-700 rounded text-gray-400 hover:text-red-400"
-            title="Close Tkinter Window"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        )}
+        <div className="flex items-center gap-1 flex-shrink-0">
+          {!state.closed && (
+            <button
+              type="button"
+              onClick={handleFitWindow}
+              className="p-0.5 hover:bg-gray-700 rounded text-gray-400 hover:text-blue-400"
+              title="Fit Tkinter Window to Pane (or drag window corner/edges)"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {isRunning && !state.closed && (
+            <button
+              type="button"
+              onClick={() => sendUiEvent({ type: "quit" })}
+              className="p-0.5 hover:bg-gray-700 rounded text-gray-400 hover:text-red-400"
+              title="Close Tkinter Window"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
       </div>
-      <div className="flex-1 min-h-0 w-full rounded border border-gray-700 overflow-hidden bg-slate-200">
+      <div className="flex-1 min-w-0 min-h-0 w-full rounded border border-gray-700 overflow-hidden bg-slate-900">
         <iframe
           key={state.sessionId}
           ref={iframeRef}

@@ -1,15 +1,217 @@
 """Pyodide Web Worker bridge for tkinter-web-backend."""
 
 import base64
+import functools
 import sys
 import time
 import _pytogether_bridge as _bridge
+
+_TKWEB_EXTRA_CSS = """
+/* PyTogether desktop & resize handle overrides */
+html.embedded, html.embedded body {
+  width: 100% !important;
+  height: 100% !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  overflow: auto !important;
+}
+html.embedded #desktop {
+  min-width: 100% !important;
+  min-height: 100% !important;
+}
+html.embedded .tkw-input {
+  top: 0;
+  left: 0;
+}
+.tkw-window {
+  min-width: 100px;
+  min-height: 70px;
+}
+.tkw-resize.e {
+  top: 32px;
+  right: -3px;
+  bottom: 16px;
+  width: 10px;
+}
+.tkw-resize.s {
+  left: 10px;
+  right: 16px;
+  bottom: -3px;
+  height: 10px;
+}
+.tkw-resize.se {
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  border-bottom-right-radius: 9px;
+  background: linear-gradient(
+    135deg,
+    transparent 42%,
+    rgba(100, 116, 139, 0.5) 42%,
+    rgba(100, 116, 139, 0.5) 52%,
+    transparent 52%,
+    transparent 68%,
+    rgba(100, 116, 139, 0.75) 68%,
+    rgba(100, 116, 139, 0.75) 78%,
+    transparent 78%
+  );
+}
+.tkw-resize.e:hover {
+  background: rgba(59, 130, 246, 0.28);
+}
+.tkw-resize.s:hover {
+  background: rgba(59, 130, 246, 0.28);
+}
+.tkw-resize.se:hover {
+  background: linear-gradient(
+    135deg,
+    transparent 42%,
+    rgba(59, 130, 246, 0.85) 42%,
+    rgba(59, 130, 246, 0.85) 52%,
+    transparent 52%,
+    transparent 68%,
+    rgba(59, 130, 246, 0.95) 68%,
+    rgba(59, 130, 246, 0.95) 78%,
+    transparent 78%
+  );
+}
+"""
+
+_TKWEB_EXTRA_JS = """
+// PyTogether enhancements: accessible resize grips, fit-to-pane, titlebar dblclick toggle
+(function () {
+  const desk = document.getElementById("desktop");
+  const labelHandles = (root) => {
+    if (!root || !root.querySelectorAll) return;
+    for (const r of root.querySelectorAll(".tkw-resize")) {
+      if (r.dataset.pytogWired) continue;
+      r.dataset.pytogWired = "1";
+      const dir = r.classList.contains("se")
+        ? "corner"
+        : r.classList.contains("e")
+          ? "right edge"
+          : "bottom edge";
+      r.title = `Drag ${dir} to resize window`;
+      r.setAttribute("aria-label", `Resize window (${dir})`);
+    }
+  };
+  if (desk) {
+    labelHandles(desk);
+    new MutationObserver(() => labelHandles(desk)).observe(desk, { childList: true, subtree: true });
+  }
+
+  function findTargetWin() {
+    if (!window.tkweb || !window.tkweb.apps) return null;
+    let best = null;
+    for (const app of window.tkweb.apps.values()) {
+      for (const win of app.windows.values()) {
+        if (!win.desc || win.desc.overrideredirect || win.desc.menu) continue;
+        if (win.el.classList.contains("withdrawn") || win.el.classList.contains("iconic")) continue;
+        best = win;
+        if (win.el.classList.contains("active")) return win;
+      }
+    }
+    return best;
+  }
+
+  function fitWinToPane(win, toggle) {
+    if (!win || !win.desc) return;
+    const resizable = win.desc.resizable || [true, true];
+    const offset = win.frameOffset();
+    const deskW = document.documentElement.clientWidth || window.innerWidth;
+    const deskH = document.documentElement.clientHeight || window.innerHeight;
+    const targetW = Math.max(120, deskW - 14);
+    const targetH = Math.max(80, deskH - offset - 14);
+    const prev = win.desc._pytogPrevGeom;
+    if (
+      toggle &&
+      prev &&
+      Math.abs(win.w - targetW) <= 4 &&
+      Math.abs(win.h - targetH) <= 4
+    ) {
+      win.desc._pytogPrevGeom = null;
+      win.desc.x = prev.x;
+      win.desc.y = prev.y;
+      win.place();
+      window.tkweb.send({ t: "wm", app: win.app.id, win: win.path, op: "move", x: prev.x, y: prev.y });
+      window.tkweb.send({
+        t: "wm",
+        app: win.app.id,
+        win: win.path,
+        op: "resize",
+        w: resizable[0] ? Math.round(prev.w) : win.w,
+        h: resizable[1] ? Math.round(prev.h) : win.h,
+      });
+      return;
+    }
+    if (!win.desc._pytogPrevGeom) {
+      win.desc._pytogPrevGeom = { x: win.desc.x, y: win.desc.y, w: win.w, h: win.h };
+    }
+    win.desc.x = 4;
+    win.desc.y = offset + 4;
+    win.place();
+    window.tkweb.send({ t: "wm", app: win.app.id, win: win.path, op: "move", x: win.desc.x, y: win.desc.y });
+    window.tkweb.send({
+      t: "wm",
+      app: win.app.id,
+      win: win.path,
+      op: "resize",
+      w: resizable[0] ? Math.round(targetW) : win.w,
+      h: resizable[1] ? Math.round(targetH) : win.h,
+    });
+  }
+
+  document.addEventListener("dblclick", (e) => {
+    const bar = e.target && e.target.closest ? e.target.closest(".tkw-titlebar") : null;
+    if (!bar || (e.target.closest && e.target.closest(".tkw-btn"))) return;
+    const winEl = bar.closest(".tkw-window");
+    if (!winEl || !window.tkweb || !window.tkweb.apps) return;
+    for (const app of window.tkweb.apps.values()) {
+      for (const win of app.windows.values()) {
+        if (win.el === winEl) {
+          fitWinToPane(win, true);
+          return;
+        }
+      }
+    }
+  });
+
+  window.addEventListener("message", (e) => {
+    if (e.data && e.data.source === "pytogether-tkweb" && e.data.type === "fit") {
+      fitWinToPane(findTargetWin(), false);
+    }
+  });
+})();
+"""
+
+
+@functools.cache
+def _get_embedded_html():
+    from tkinter_web.page import embedded_page
+
+    html = embedded_page()
+    html = html.replace(
+        'send({ t: "hello", screen: [1024, 768] });',
+        'send({ t: "hello", screen: [Math.max(window.innerWidth, 160), Math.max(window.innerHeight, 120)] });',
+        1,
+    )
+    html = html.replace(
+        "return [Math.max(window.innerWidth, 320), Math.max(window.innerHeight, 240)];",
+        "return [Math.max(window.innerWidth, 160), Math.max(window.innerHeight, 120)];",
+        1,
+    )
+    html = html.replace("</style>", f"{_TKWEB_EXTRA_CSS}\n</style>", 1)
+    idx = html.rfind("</script>")
+    if idx != -1:
+        html = html[:idx] + f"\n{_TKWEB_EXTRA_JS}\n" + html[idx:]
+    return html
 
 
 def _make_transport_and_app():
     from tkinter_web import app as _app_module
     from tkinter_web.app import Application
-    from tkinter_web.page import embedded_page, font_file
+    from tkinter_web.page import font_file
     from tkinter_web.tk.input import Input
     from tkinter_web.tk.interp import Interp
     from tkinter_web.tk.tcl import TclError
@@ -25,7 +227,7 @@ def _make_transport_and_app():
             _bridge.send_ui({
                 "kind": "tkweb_open",
                 "cid": cid,
-                "html": embedded_page(),
+                "html": _get_embedded_html(),
             })
 
         def close(self, cid):
@@ -117,6 +319,8 @@ def _make_transport_and_app():
                 self.transport.send_font(cid, msg.get("face"))
                 return
             super().handle(cid, msg)
+            if t == "screen":
+                self.flush()
 
         def _pump_once(self, wait_ms=0):
             self._run_deferred()

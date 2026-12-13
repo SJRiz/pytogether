@@ -343,7 +343,7 @@ export default function EmbedPlayground() {
 
                         <div ref={consoleScrollRef} className={`flex-1 p-3 md:p-4 overflow-y-auto font-mono text-xs md:text-sm space-y-1 scrollbar-hide min-h-0 ${'bg-gray-900'}`} style={{ scrollbarWidth: 'none' }}>
                             {runner.displayMode && (
-                                <div className="mb-3 h-72 flex items-center justify-center">
+                                <div className="mb-3 h-72 min-h-[180px] max-h-[75vh] resize-y overflow-hidden flex items-center justify-center">
                                     <DisplayPane runner={runner} />
                                 </div>
                             )}

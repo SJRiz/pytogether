@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { ArrowLeft, GripVertical, Terminal, X, MessageSquare, Eye, Wifi, WifiOff, Play, Download, Trash2, Clock, ArrowDown } from "lucide-react";
+import { ArrowLeft, GripVertical, Terminal, X, MessageSquare, Eye, Wifi, WifiOff, Play, Download, Trash2, Clock, ArrowDown, Maximize2, Minimize2 } from "lucide-react";
 
 export default function CodeLayout({
   // UI Slots
@@ -40,6 +40,7 @@ export default function CodeLayout({
   const [isDraggingVertical, setIsDraggingVertical] = useState(false);
   const [showChat, setShowChat] = useState(false);
   const [showPlot, setShowPlot] = useState(false);
+  const [isPlotExpanded, setIsPlotExpanded] = useState(false);
   const [showDownloadMenu, setShowDownloadMenu] = useState(false);
   const [hasUnread, setHasUnread] = useState(false);
   const [isMobile, setIsMobile] = useState(false);
@@ -150,6 +151,7 @@ export default function CodeLayout({
       setShowChat(false);
     } else {
       setShowPlot(false);
+      setIsPlotExpanded(false);
     }
   }, [!!plotContent]);
 
@@ -165,7 +167,8 @@ export default function CodeLayout({
     const handleMouseMove = (e) => {
       if (!isDragging) return;
       const deltaX = dragStartX.current - e.clientX;
-      const newWidth = Math.max(200, Math.min(800, dragStartWidth.current + deltaX));
+      const maxW = Math.max(400, window.innerWidth - 240);
+      const newWidth = Math.max(200, Math.min(maxW, dragStartWidth.current + deltaX));
       setConsoleWidth(newWidth);
     };
     const handleMouseUp = () => setIsDragging(false);
@@ -173,12 +176,14 @@ export default function CodeLayout({
     if (isDragging) {
       document.addEventListener('mousemove', handleMouseMove);
       document.addEventListener('mouseup', handleMouseUp);
+      window.addEventListener('blur', handleMouseUp);
       document.body.style.cursor = 'ew-resize';
       document.body.style.userSelect = 'none';
     }
     return () => {
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mouseup', handleMouseUp);
+      window.removeEventListener('blur', handleMouseUp);
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
     };
@@ -196,7 +201,8 @@ export default function CodeLayout({
     const handleMouseMove = (e) => {
       if (!isDraggingVertical) return;
       const deltaY = dragStartY.current - e.clientY;
-      const newHeight = Math.max(100, Math.min(800, dragStartHeight.current + deltaY));
+      const maxH = Math.max(240, window.innerHeight - 160);
+      const newHeight = Math.max(100, Math.min(maxH, dragStartHeight.current + deltaY));
       setBottomPaneHeight(newHeight);
     };
     const handleMouseUp = () => setIsDraggingVertical(false);
@@ -204,12 +210,14 @@ export default function CodeLayout({
     if (isDraggingVertical) {
       document.addEventListener('mousemove', handleMouseMove);
       document.addEventListener('mouseup', handleMouseUp);
+      window.addEventListener('blur', handleMouseUp);
       document.body.style.cursor = 'ns-resize';
       document.body.style.userSelect = 'none';
     }
     return () => {
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mouseup', handleMouseUp);
+      window.removeEventListener('blur', handleMouseUp);
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
     };
@@ -365,14 +373,14 @@ export default function CodeLayout({
         </div>
 
         {/* CONSOLE AREA */}
-        <div className={`${!showConsole ? 'hidden' : 'flex'} ${isMobile ? 'w-full flex-1 min-h-0' : 'flex-shrink-0'}`}>
+        <div className={`${!showConsole ? 'hidden' : 'flex'} ${isMobile ? 'w-full flex-1 min-h-0' : 'flex-shrink-0 h-full min-h-0 min-w-0'}`}>
           {!isMobile && (
             <div className={`w-1 bg-gray-700 hover:bg-blue-500 cursor-ew-resize flex items-center justify-center group transition-colors duration-200 ${isDragging ? 'bg-blue-500' : ''}`} onMouseDown={handleMouseDown}>
               <GripVertical className="h-4 w-4 text-gray-500 opacity-0 group-hover:opacity-100 transition-opacity duration-200" />
             </div>
           )}
 
-          <div className="flex flex-col bg-gray-850 h-full" style={{ width: isMobile ? '100%' : `${consoleWidth}px` }}>
+          <div className="flex flex-col bg-gray-850 h-full min-w-0 min-h-0" style={{ width: isMobile ? '100%' : `${consoleWidth}px` }}>
             <div className="bg-gray-800 px-3 md:px-4 py-2 border-b border-gray-700 flex items-center justify-between flex-shrink-0">
               <div className="flex items-center space-x-2">
                 <Terminal className="h-4 w-4 text-gray-400" />
@@ -426,25 +434,54 @@ export default function CodeLayout({
             </div>
 
             {showPlot && (
-              <div className="border-t border-gray-700 flex-col flex-shrink-0 relative group" style={{ height: isMobile ? '300px' : `${bottomPaneHeight}px`, display: 'flex' }}>
-                {!isMobile && (
+              <div
+                className={
+                  isPlotExpanded
+                    ? "fixed inset-4 md:inset-8 z-40 rounded-lg border border-gray-600 shadow-2xl flex flex-col bg-gray-900 min-w-0 min-h-0"
+                    : "border-t border-gray-700 flex flex-col flex-shrink-0 relative group min-w-0 min-h-0"
+                }
+                style={
+                  isPlotExpanded
+                    ? undefined
+                    : { height: isMobile ? '300px' : `${bottomPaneHeight}px`, maxHeight: isMobile ? undefined : 'calc(100% - 88px)' }
+                }
+              >
+                {!isMobile && !isPlotExpanded && (
                   <div
-                    className={`absolute top-0 left-0 right-0 h-1 -mt-0.5 bg-gray-700 hover:bg-blue-500 cursor-ns-resize z-50 transition-colors duration-200 ${isDraggingVertical ? 'bg-blue-500' : ''}`}
+                    className={`absolute top-0 left-0 right-0 h-1.5 -mt-0.5 bg-gray-700 hover:bg-blue-500 cursor-ns-resize z-50 transition-colors duration-200 ${isDraggingVertical ? 'bg-blue-500' : ''}`}
                     onMouseDown={handleVerticalMouseDown}
                   />
                 )}
-                <div className="bg-gray-800 px-3 md:px-4 py-2 border-b border-gray-700 flex items-center justify-between">
-                  <div className="flex items-center space-x-2"><Eye className="h-4 w-4 text-gray-400" /><h2 className="text-xs md:text-sm font-medium text-gray-300">{displayTitle}</h2></div>
-                  <button onClick={() => { setShowPlot(false); if (onClearPlot) onClearPlot(); }} className="p-1 hover:bg-gray-700 rounded" title={`Close ${displayTitle}`}><X className="h-4 w-4 text-gray-400" /></button>
+                <div className="bg-gray-800 px-3 md:px-4 py-2 border-b border-gray-700 flex items-center justify-between flex-shrink-0">
+                  <div className="flex items-center space-x-2 min-w-0">
+                    <Eye className="h-4 w-4 text-gray-400 flex-shrink-0" />
+                    <h2 className="text-xs md:text-sm font-medium text-gray-300 truncate">{displayTitle}</h2>
+                  </div>
+                  <div className="flex items-center gap-1 flex-shrink-0">
+                    <button
+                      onClick={() => setIsPlotExpanded((prev) => !prev)}
+                      className="p-1 hover:bg-gray-700 rounded text-gray-400 hover:text-blue-400"
+                      title={isPlotExpanded ? `Restore ${displayTitle}` : `Expand ${displayTitle}`}
+                    >
+                      {isPlotExpanded ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+                    </button>
+                    <button
+                      onClick={() => { setIsPlotExpanded(false); setShowPlot(false); if (onClearPlot) onClearPlot(); }}
+                      className="p-1 hover:bg-gray-700 rounded text-gray-400 hover:text-red-400"
+                      title={`Close ${displayTitle}`}
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
                 </div>
-                <div className="flex-1 p-2 md:p-3 overflow-auto bg-gray-900 flex items-center justify-center min-h-0">
+                <div className={`flex-1 p-2 md:p-3 overflow-hidden bg-gray-900 flex items-center justify-center min-w-0 min-h-0 ${(isDragging || isDraggingVertical) ? 'pointer-events-none select-none' : ''}`}>
                   {plotContent || <div className="text-gray-500 italic text-xs">Visual output will appear here...</div>}
                 </div>
               </div>
             )}
 
             {showChat && (
-              <div className="border-t border-gray-700 flex flex-col flex-shrink-0 relative group" style={{ height: isMobile ? '300px' : `${bottomPaneHeight}px`, display: 'flex' }}>
+              <div className="border-t border-gray-700 flex flex-col flex-shrink-0 relative group min-w-0 min-h-0" style={{ height: isMobile ? '300px' : `${bottomPaneHeight}px`, maxHeight: isMobile ? undefined : 'calc(100% - 88px)', display: 'flex' }}>
                 {!isMobile && (
                   <div
                     className={`absolute top-0 left-0 right-0 h-1 -mt-0.5 bg-gray-700 hover:bg-blue-500 cursor-ns-resize z-50 transition-colors duration-200 ${isDraggingVertical ? 'bg-blue-500' : ''}`}
@@ -466,6 +503,9 @@ export default function CodeLayout({
           </div>
         </div>
       </div>
+      {(isDragging || isDraggingVertical) && (
+        <div className={`fixed inset-0 z-50 ${isDragging ? 'cursor-ew-resize' : 'cursor-ns-resize'}`} />
+      )}
     </div>
   );
 }

@@ -43,6 +43,7 @@ _STANDALONE_ENHANCEMENTS = """
       screen.setAttribute("preserveAspectRatio", "xMidYMid meet");
       screen.setAttribute("viewBox", `0 0 ${logicalWidth} ${logicalHeight}`);
     };
+    window.addEventListener("resize", () => resizeScreenToViewport());
 
     const _baseApply = apply;
 
@@ -238,6 +239,39 @@ def _get_standalone_html():
         html = html.replace(
             "const parentTransport =",
             "const parentTransport = true; const _unused_pt =",
+            1,
+        )
+
+    # Replace resizeScreenToViewport BEFORE window.addEventListener("resize", resizeScreenToViewport)
+    # binds to it, so shrinking/growing the console always scales the SVG proportionally.
+    orig_resize_fn = (
+        '    function resizeScreenToViewport() {\n'
+        '      const viewportWidth = window.innerWidth;\n'
+        '      const viewportHeight = window.innerHeight;\n'
+        '      if (!logicalWidth || !logicalHeight || !viewportWidth || !viewportHeight) return;\n'
+        '\n'
+        '      const x = (logicalWidth - viewportWidth) / 2;\n'
+        '      const y = (logicalHeight - viewportHeight) / 2;\n'
+        '      screen.setAttribute(\n'
+        '        "viewBox", `${x} ${y} ${viewportWidth} ${viewportHeight}`\n'
+        '      );\n'
+        '    }'
+    )
+    new_resize_fn = (
+        '    function resizeScreenToViewport() {\n'
+        '      if (!logicalWidth || !logicalHeight) return;\n'
+        '      screen.setAttribute("preserveAspectRatio", "xMidYMid meet");\n'
+        '      screen.setAttribute("viewBox", `0 0 ${logicalWidth} ${logicalHeight}`);\n'
+        '    }'
+    )
+    if orig_resize_fn in html:
+        html = html.replace(orig_resize_fn, new_resize_fn, 1)
+
+    svg_css = "svg { display: block; width: 100vw; height: 100vh; background: white; }"
+    if svg_css in html:
+        html = html.replace(
+            svg_css,
+            "svg { display: block; width: 100%; height: 100%; max-width: 100%; max-height: 100%; background: white; }",
             1,
         )
 
