@@ -51,6 +51,8 @@ end
 return val
 """
 
+DRAINING_KEY = "pytogether:draining"
+
 
 class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
 
@@ -85,6 +87,15 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
         # Connection Accepted
         await self.channel_layer.group_add(self.room, self.channel_name)
         await self.channel_layer.group_add("global_connection_group", self.channel_name)
+
+        # Reject new sockets while deploy drain/flushall is running so state isn't wiped mid-connect
+        if await ASYNC_REDIS.exists(DRAINING_KEY):
+            await self.channel_layer.group_discard(self.room, self.channel_name)
+            await self.channel_layer.group_discard("global_connection_group", self.channel_name)
+            await self.accept()
+            await self.close(code=4000)
+            return
+
         self.joined_room = True
         await self.accept()
         await track_user_async(self.user.pk)
@@ -109,6 +120,9 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
         if current_connections == 1:
             await self.channel_layer.group_send(self.room, {"type": "users_changed"})
             await track_ws_connection_async(True)
+        else:
+            # Extra tabs still need the room roster for their own awareness state
+            await self.users_changed({})
 
         room_users = await ASYNC_REDIS.hlen(active_set_key(self.project_id))
         await track_max_room_async(room_users)

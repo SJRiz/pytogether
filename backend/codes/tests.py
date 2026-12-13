@@ -1,7 +1,7 @@
 import asyncio
 import uuid
 import y_py as Y
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -244,3 +244,26 @@ class YjsConsumerAsyncTests(TransactionTestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "size_limit")
         self.assertEqual(self.fake_redis.get(ydoc_key(self.project.id)), initial_bytes)
+
+    def test_consumer_rejects_connect_with_4000_while_draining(self):
+        from codes import consumers
+
+        self.fake_redis.set(consumers.DRAINING_KEY, b"1")
+
+        consumer = YjsCodeConsumer()
+        consumer.scope = {
+            "url_route": {"kwargs": {"group_id": str(self.group.id), "project_id": str(self.project.id)}},
+            "user": self.user,
+            "query_string": b"",
+        }
+        consumer.channel_name = "test-channel"
+        consumer.channel_layer = AsyncMock()
+        consumer.accept = AsyncMock()
+        consumer.close = AsyncMock()
+
+        with patch.object(consumers, "ASYNC_REDIS", self.fake_async_redis):
+            asyncio.run(consumer.connect())
+
+        consumer.accept.assert_awaited_once()
+        consumer.close.assert_awaited_once_with(code=4000)
+        self.assertFalse(consumer.joined_room)

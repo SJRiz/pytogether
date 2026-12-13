@@ -187,17 +187,49 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
 
   useEffect(() => {
     if (!location.state?.projectName && groupId && projectId) {
-      api.get(`/groups/${groupId}/projects/${projectId}/`)
-        .then(response => {
+      const baseURL = import.meta.env.VITE_API_BASE_URL || '';
+      const fetchName = async () => {
+        const getWithToken = (t) => axios.get(`${baseURL}/groups/${groupId}/projects/${projectId}/`, {
+          headers: t ? { Authorization: `Bearer ${t}` } : {},
+          withCredentials: true,
+        });
+        try {
+          let response;
+          try {
+            response = await getWithToken(sessionStorage.getItem("access_token"));
+          } catch (err) {
+            if (err?.response?.status === 401) {
+              const refreshRes = await axios.post(`${baseURL}/api/auth/token/refresh/`, {}, { withCredentials: true });
+              if (refreshRes.data?.access) {
+                sessionStorage.setItem("access_token", refreshRes.data.access);
+                api.defaults.headers.common['Authorization'] = `Bearer ${refreshRes.data.access}`;
+                response = await getWithToken(refreshRes.data.access);
+              } else {
+                throw err;
+              }
+            } else {
+              throw err;
+            }
+          }
           // Update both the display name and the edit-input name
           setProjectName(response.data.project_name || "Untitled Project");
           setTempName(response.data.project_name || "Untitled Project");
-        })
-        .catch(err => {
+        } catch (err) {
           console.error("Failed to fetch project details", err);
-          setProjectName("Unknown Project");
-          setTempName("Unknown Project");
-        });
+          let fallbackName = "Unknown Project";
+          try {
+            const cached = JSON.parse(localStorage.getItem('previousProjectData') || 'null');
+            if (cached && String(cached.projectId) === String(projectId) && cached.projectName) {
+              fallbackName = cached.projectName;
+            }
+          } catch {
+            // ignore storage parse error
+          }
+          setProjectName(fallbackName);
+          setTempName(fallbackName);
+        }
+      };
+      fetchName();
     }
   }, [groupId, projectId, location.state]);
 
@@ -431,10 +463,16 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         }
 
         // If user edited back under 70 KB, request a state-vector sync so rejected edits aren't missed
+        let recoveredFromSizeLimit = false;
         if (sizeLimitBlockedRef.current) {
           const encodedBytes = Y.encodeStateAsUpdate(ydoc).byteLength;
           if (encodedBytes <= MAX_DOC_BYTES) {
             sizeLimitBlockedRef.current = false;
+            recoveredFromSizeLimit = true;
+            if (flushTimerRef.current) {
+              clearTimeout(flushTimerRef.current);
+              flushTimerRef.current = null;
+            }
             const openWs = wsRef.current;
             if (openWs && openWs.readyState === WebSocket.OPEN && isSyncedRef.current) {
               setTimeout(() => {
@@ -459,7 +497,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         scheduleIdbSave(true);
 
         const ws = wsRef.current;
-        if (ws && ws.readyState === WebSocket.OPEN && isSyncedRef.current && !sizeLimitBlockedRef.current) {
+        if (ws && ws.readyState === WebSocket.OPEN && isSyncedRef.current && !sizeLimitBlockedRef.current && !recoveredFromSizeLimit) {
           if (!flushTimerRef.current) {
             flushTimerRef.current = setTimeout(() => {
               flushTimerRef.current = null;
@@ -606,6 +644,88 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       return activeToken;
     };
 
+    const handleSocketClosed = async (sock, closeCode = 1006) => {
+      if (!sock || sock !== wsRef.current) return;
+      console.log('Disconnected. Code:', closeCode);
+
+      sock.onopen = null;
+      sock.onmessage = null;
+      sock.onerror = null;
+      sock.onclose = null;
+      wsRef.current = null;
+      if (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING) {
+        try {
+          sock.close();
+        } catch {
+          // Ignore close errors on already-dropping sockets
+        }
+      }
+
+      if (pinger) {
+        clearInterval(pinger);
+        pinger = null;
+      }
+      if (flushTimerRef.current) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+
+      awarenessRef.current?.setLocalState(null);
+      setIsConnected(false);
+
+      // Move unacked updates back to pending so UI reflects unsynced state cleanly
+      if (unackedUpdatesRef.current.size > 0) {
+        const unackedList = Array.from(unackedUpdatesRef.current.values());
+        unackedUpdatesRef.current.clear();
+        pendingUpdatesRef.current = [...unackedList, ...pendingUpdatesRef.current];
+        if (pendingUpdatesRef.current.length > MAX_PENDING_QUEUE) {
+          pendingUpdatesRef.current = [Y.mergeUpdates(pendingUpdatesRef.current)];
+        }
+        refreshUnsentCount();
+      }
+
+      if (isUnmountingRef.current) return;
+
+      // Auth rejections: allow one refresh retry for expired JWT (4001), never for 4003
+      if (closeCode === 4003) {
+        await clearPersistedYDoc(projectId);
+        voiceRef.current?.leaveCall();
+        navigate("/home");
+        return;
+      }
+
+      if (closeCode === 4001) {
+        if (!authRetryUsedRef.current) {
+          authRetryUsedRef.current = true;
+          const refreshed = await refreshAccessTokenQuietly();
+          if (refreshed) {
+            scheduleReconnect();
+            return;
+          }
+        }
+        voiceRef.current?.leaveCall();
+        navigate("/home");
+        return;
+      }
+
+      // If the user reloaded offline with unsaved IndexedDB work, unlock editor for local draft
+      if (!isSyncedRef.current && hasUnsyncedEditsRef.current && ytextRef.current) {
+        isSyncedRef.current = true;
+        setIsSynced(true);
+      }
+
+      if (navigator.onLine === false) {
+        if (reconnectTimerRef.current) {
+          clearTimeout(reconnectTimerRef.current);
+          reconnectTimerRef.current = null;
+        }
+        setConnectionStatus('reconnecting');
+        return;
+      }
+
+      scheduleReconnect();
+    };
+
     const connect = async () => {
       if (isUnmountingRef.current) return;
       const myConnectSeq = ++connectSeqRef.current;
@@ -619,10 +739,21 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         if (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING) {
           prev.close();
         }
+        wsRef.current = null;
       }
       if (pinger) {
         clearInterval(pinger);
         pinger = null;
+      }
+
+      if (navigator.onLine === false) {
+        setIsConnected(false);
+        setConnectionStatus('reconnecting');
+        if (!isSyncedRef.current && hasUnsyncedEditsRef.current && ytextRef.current) {
+          isSyncedRef.current = true;
+          setIsSynced(true);
+        }
+        return;
       }
 
       const activeToken = await ensureFreshToken();
@@ -661,8 +792,8 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
             unansweredPingSinceRef.current !== null &&
             now - unansweredPingSinceRef.current > PONG_TIMEOUT_MS
           ) {
-            console.warn('WebSocket pong timeout — closing half-open socket to reconnect');
-            ws.close();
+            console.warn('WebSocket pong timeout — dropping half-open socket to reconnect');
+            handleSocketClosed(ws, 1006);
             return;
           }
 
@@ -767,7 +898,8 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
                   pendingUpdatesRef.current = [res.missingForServer];
                   refreshUnsentCount();
                 }
-              } else if (!res.missingForServer && pendingUpdatesRef.current.length === 0) {
+              } else if (!res.missingForServer && (serverSvBytes || pendingUpdatesRef.current.length === 0)) {
+                pendingUpdatesRef.current = [];
                 unackedUpdatesRef.current.clear();
                 hasUnsyncedEditsRef.current = false;
                 setSizeLimitExceeded(false);
@@ -897,64 +1029,8 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         setIsConnected(false);
       };
 
-      ws.onclose = async (event) => {
-        if (ws !== wsRef.current) return;
-        console.log('Disconnected. Code:', event.code);
-        if (pinger) {
-          clearInterval(pinger);
-          pinger = null;
-        }
-        if (flushTimerRef.current) {
-          clearTimeout(flushTimerRef.current);
-          flushTimerRef.current = null;
-        }
-
-        awarenessRef.current?.setLocalState(null);
-        setIsConnected(false);
-
-        // Move unacked updates back to pending so UI reflects unsynced state cleanly
-        if (unackedUpdatesRef.current.size > 0) {
-          const unackedList = Array.from(unackedUpdatesRef.current.values());
-          unackedUpdatesRef.current.clear();
-          pendingUpdatesRef.current = [...unackedList, ...pendingUpdatesRef.current];
-          if (pendingUpdatesRef.current.length > MAX_PENDING_QUEUE) {
-            pendingUpdatesRef.current = [Y.mergeUpdates(pendingUpdatesRef.current)];
-          }
-          refreshUnsentCount();
-        }
-
-        if (isUnmountingRef.current) return;
-
-        // Auth rejections: allow one refresh retry for expired JWT (4001), never for 4003
-        if (event.code === 4003) {
-          await clearPersistedYDoc(projectId);
-          voiceRef.current?.leaveCall();
-          navigate("/home");
-          return;
-        }
-
-        if (event.code === 4001) {
-          if (!authRetryUsedRef.current) {
-            authRetryUsedRef.current = true;
-            const refreshed = await refreshAccessTokenQuietly();
-            if (refreshed) {
-              scheduleReconnect();
-              return;
-            }
-          }
-          await clearPersistedYDoc(projectId);
-          voiceRef.current?.leaveCall();
-          navigate("/home");
-          return;
-        }
-
-        // If the user reloaded offline with unsaved IndexedDB work, unlock editor for local draft
-        if (!isSyncedRef.current && hasUnsyncedEditsRef.current && ytextRef.current) {
-          isSyncedRef.current = true;
-          setIsSynced(true);
-        }
-
-        scheduleReconnect();
+      ws.onclose = (event) => {
+        handleSocketClosed(ws, event.code);
       };
     };
 
@@ -982,9 +1058,24 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       }
     };
 
+    const handleOffline = () => {
+      if (isUnmountingRef.current) return;
+      if (wsRef.current) {
+        handleSocketClosed(wsRef.current, 1006);
+      } else {
+        if (reconnectTimerRef.current) {
+          clearTimeout(reconnectTimerRef.current);
+          reconnectTimerRef.current = null;
+        }
+        setIsConnected(false);
+        setConnectionStatus('reconnecting');
+      }
+    };
+
     window.addEventListener('pagehide', handleVisibilityOrPageHide);
     document.addEventListener('visibilitychange', handleVisibilityOrPageHide);
     window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
 
     (async () => {
       const persisted = await loadPersistedYDoc(projectId);
@@ -1009,6 +1100,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       window.removeEventListener('pagehide', handleVisibilityOrPageHide);
       document.removeEventListener('visibilitychange', handleVisibilityOrPageHide);
       window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
 
       if (reconnectTimerRef.current) {
         clearTimeout(reconnectTimerRef.current);
