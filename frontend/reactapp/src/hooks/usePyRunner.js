@@ -53,6 +53,8 @@ export function usePyRunner() {
   const inputRef = useRef(null);
   const terminalRef = useRef(null);
   const frameHandlerRef = useRef(null);
+  const activeRunIdRef = useRef(0);
+  const stoppedRunIdRef = useRef(0);
   const pendingFrameRef = useRef(null);
   const turtleHandlerRef = useRef(null);
   const pendingTurtleCmdsRef = useRef([]);
@@ -178,8 +180,10 @@ export function usePyRunner() {
           } else if (part.type === "system") {
             addConsoleEntry(part.text, "system");
           } else if (part.type === "input_prompt") {
-            addConsoleEntry(part.text, "system");
-            setWaitingForInput(true);
+            if (stoppedRunIdRef.current !== activeRunIdRef.current) {
+              addConsoleEntry(part.text, "system");
+              setWaitingForInput(true);
+            }
           } else if (part.type === "internal_error" || part.type === "stderr") {
             if (part.text.includes("TqdmMonitorWarning")) return;
             if (!part.text.trim()) return;
@@ -276,6 +280,7 @@ export function usePyRunner() {
 
   const runCode = async (codeString) => {
     if (isLoading || isRunning) return;
+    const runId = ++activeRunIdRef.current;
     setIsRunning(true);
     setErrorLine(null);
     clearDisplay();
@@ -288,8 +293,13 @@ export function usePyRunner() {
         () => terminalRef.current.focusTerminal(),
         (msg) => terminalRef.current.handleUiMessage(msg)
       );
-      if (!waitingForInput) addConsoleEntry(">>> Completed", "system");
+      if (!waitingForInput && stoppedRunIdRef.current !== runId) {
+        addConsoleEntry(">>> Completed", "system");
+      }
     } catch (err) {
+      if (stoppedRunIdRef.current === runId) {
+        return;
+      }
       const errStr = err.toString();
       const isSystemExit = err.type === "SystemExit" || errStr.includes("SystemExit");
       const isInterrupt = err.type === "InterruptError" || errStr.includes("KeyboardInterrupt");
@@ -300,11 +310,14 @@ export function usePyRunner() {
         addConsoleEntry(errStr, "error");
       }
     } finally {
-      if (!waitingForInput) setIsRunning(false);
+      if (!waitingForInput && activeRunIdRef.current === runId) {
+        setIsRunning(false);
+      }
     }
   };
 
   const stopCode = () => {
+    stoppedRunIdRef.current = activeRunIdRef.current;
     stopUiTask();
     taskClient.interrupt();
     setWaitingForInput(false);
@@ -316,7 +329,11 @@ export function usePyRunner() {
     if (!waitingForInput) return;
     addConsoleEntry(value, "input");
     setWaitingForInput(false);
-    await taskClient.writeMessage(value);
+    try {
+      await taskClient.writeMessage(value);
+    } catch {
+      // Ignore if execution ended or was stopped before message delivery
+    }
   };
 
   return {
