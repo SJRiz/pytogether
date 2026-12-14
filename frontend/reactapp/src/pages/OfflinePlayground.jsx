@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo } from "react";
+import { useState, useRef, useEffect } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { saveAs } from 'file-saver';
 import { jsPDF } from "jspdf";
@@ -8,9 +8,10 @@ import Anser from "anser";
 
 // CodeMirror
 import CodeMirror from "@uiw/react-codemirror";
+import { python } from "@codemirror/lang-python";
+import { oneDark } from "@codemirror/theme-one-dark";
 import { StateField, StateEffect } from "@codemirror/state";
 import { Decoration, EditorView } from "@codemirror/view";
-import { pyTogetherEditorTheme } from "../editor/editorTheme";
 
 // API
 import api from "../../axiosConfig";
@@ -18,11 +19,9 @@ import api from "../../axiosConfig";
 // Components & Hooks
 import CodeLayout from "../components/CodeLayout";
 import DisplayPane from "../components/DisplayPane";
-import PyodideNotice from "../components/PyodideNotice";
 import { getDisplayTitle } from "../utils/displayHelpers";
 import { usePyRunner } from "../hooks/usePyRunner";
 import { useLocalCanvas } from "../hooks/useLocalCanvas";
-import { usePythonEditor } from "../hooks/usePythonEditor";
 
 // Error line decoration
 const errorLineDeco = Decoration.line({ class: "cm-error-line" });
@@ -79,19 +78,6 @@ export default function OfflinePlayground() {
     // Hooks
     const runner = usePyRunner();
     const canvas = useLocalCanvas();
-    const pyEditor = usePythonEditor(editorViewRef);
-
-    useEffect(() => {
-        if (!token) {
-            pyEditor.applyDetectedIndent(code);
-        }
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
-
-    const editorExtensions = useMemo(
-        () => [...pyEditor.baseExtensions, errorLineField],
-        [pyEditor.baseExtensions]
-    );
 
     useEffect(() => {
         if (token) {
@@ -100,9 +86,7 @@ export default function OfflinePlayground() {
                 try {
                     const res = await api.get(`/api/public/snippet/${token}/`);
 
-                    const fetchedCode = res.data.code || "# No content in this project";
-                    setCode(fetchedCode);
-                    pyEditor.applyDetectedIndent(fetchedCode);
+                    setCode(res.data.code || "# No content in this project");
                     setProjectName(`Copy of ${res.data.name}`);
                     setTempName(`Copy of ${res.data.name}`);
 
@@ -262,16 +246,13 @@ export default function OfflinePlayground() {
                 value={code}
                 height="100%"
                 className="h-full text-sm"
-                theme={pyTogetherEditorTheme}
-                extensions={editorExtensions}
+                theme={oneDark}
+                extensions={[python(), errorLineField]}
                 onChange={(value) => {
                     setCode(value);
                     if (runner.errorLine) runner.setErrorLine(null);
                 }}
-                onCreateEditor={(view) => {
-                    editorViewRef.current = view;
-                    pyEditor.syncEditorIndentOnCreate(view);
-                }}
+                onCreateEditor={(view) => { editorViewRef.current = view; }}
                 basicSetup={{
                     lineNumbers: true, foldGutter: true, dropCursor: false, allowMultipleSelections: false, indentOnInput: true, bracketMatching: true, closeBrackets: true, autocompletion: true, highlightSelectionMatches: true, searchKeymap: true,
                 }}
@@ -328,8 +309,6 @@ export default function OfflinePlayground() {
     );
 
     return (
-        <>
-        <PyodideNotice />
         <CodeLayout
             // Mode
             isOfflineMode={true}
@@ -374,12 +353,6 @@ export default function OfflinePlayground() {
             onRun={() => runner.runCode(code)}
             onStop={runner.stopCode}
             onDownloadOption={handleDownload}
-            indentSize={pyEditor.indentSize}
-            onToggleIndent={pyEditor.toggleIndentSize}
-            onFormatCode={pyEditor.formatCurrentCode}
-            isFormatting={pyEditor.isFormatting}
-            formatNotice={pyEditor.formatNotice}
         />
-        </>
     );
 }

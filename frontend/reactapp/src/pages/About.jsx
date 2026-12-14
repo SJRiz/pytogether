@@ -454,14 +454,14 @@ export default function About() {
                   <Monitor className="w-5 h-5 text-purple-400" />
                 </div>
                 <div>
-                  <h3 className={`text-lg font-bold mb-1 ${'text-white'}`}>Pygame, Tkinter &amp; Turtle Support</h3>
+                  <h3 className={`text-lg font-bold mb-1 ${'text-white'}`}>Partial GUI &amp; Graphics Support</h3>
                   <p className={`text-sm leading-relaxed ${'text-slate-400'}`}>
-                    Go beyond text output right in your browser. PyTogether now supports interactive{' '}
+                    Because PyTogether runs entirely in the browser (WASM), GUI libraries like{' '}
                     <strong className="text-slate-200">Pygame</strong>,{' '}
                     <strong className="text-slate-200">Tkinter</strong>, and{' '}
-                    <strong className="text-slate-200">Turtle</strong> apps alongside standard I/O and data science libraries like{' '}
-                    <strong className="text-slate-200">Matplotlib</strong> and{' '}
-                    <strong className="text-slate-200">NumPy</strong>.
+                    <strong className="text-slate-200">Turtle</strong> have{' '}
+                    <strong className="text-slate-200">partial support</strong>—core 2D games, widgets, and drawings run directly in the browser, though some OS-native or advanced features may differ.
+                    Standard I/O and data science libraries (<strong className="text-slate-200">Matplotlib</strong>, <strong className="text-slate-200">NumPy</strong>) work seamlessly.
                   </p>
                 </div>
               </div>
