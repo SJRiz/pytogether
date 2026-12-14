@@ -1,4 +1,4 @@
-import { linter, lintGutter } from "@codemirror/lint";
+import { linter } from "@codemirror/lint";
 
 let workerInstance = null;
 let requestCounter = 0;
@@ -101,7 +101,7 @@ export function createPythonLinter(getIndentSize = () => 4) {
     }
   };
 
-  return [linter(ruffLintSource, { delay: 500 }), lintGutter()];
+  return [linter(ruffLintSource, { delay: 500 })];
 }
 
 /**
