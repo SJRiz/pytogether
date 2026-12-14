@@ -4,6 +4,7 @@ from rest_framework.response import Response
 from rest_framework import status
 from django.core import signing
 from django.conf import settings
+from django.db.models import F
 from django.db.models.functions import Coalesce
 from decouple import config
 
@@ -22,7 +23,11 @@ def get_group_or_error(group_id):
 
 def get_project_or_error(project_id):
     try:
-        return Project.objects.get(id=project_id)
+        # Annotate the code timestamp so serializers never fetch the
+        # Code row (content + ydoc_state) to read updated_at.
+        return Project.objects.annotate(
+            code_updated_at=F("code__updated_at")
+        ).get(id=project_id)
     except Project.DoesNotExist:
         return None
 
@@ -39,7 +44,9 @@ def list_projects(request, group_id):
     if not check_membership_or_error(request.user, group):
         return Response({"error": "You are not in this group"}, status=403)
 
-    projects = Project.objects.filter(group=group)
+    projects = Project.objects.filter(group=group).annotate(
+        code_updated_at=F("code__updated_at")
+    )
     serializer = ProjectDetailSerializer(projects, many=True)
 
     project_data = serializer.data
@@ -66,7 +73,7 @@ def get_project(request, group_id, project_id):
     if not group or not project: 
         return Response({"error": "Not found"}, status=404)
         
-    if project.group != group:
+    if project.group_id != group.id:
         return Response({"error": "Project does not belong to this group"}, status=400)
 
     if not check_membership_or_error(request.user, group):
@@ -131,9 +138,8 @@ def delete_project(request, group_id, project_id):
             "error": f"Cannot delete project while {active_users} user(s) are actively editing it."
         }, status=400)
 
-    if hasattr(project, 'code'):
-        project.code.delete()
-        
+    # Code row cascades with the project; fetching it first would drag
+    # content + ydoc_state through the pooler for nothing.
     project.delete()
     return Response({"message": "Project deleted"}, status=200)
 
@@ -250,14 +256,26 @@ def get_snippet_content(request, token):
         if data.get('type') != 'snippet':
             return Response({"error": "Invalid token type"}, status=400)
 
-        project = Project.objects.get(id=data['pid'])
-        
-        code_obj = Code.objects.get(project=project)
-        content = code_obj.content if hasattr(code_obj, 'content') else ""
+        # Fetch only the two values returned; a full Code row would drag
+        # ydoc_state through the pooler on this public endpoint.
+        project_name = (
+            Project.objects.filter(id=data['pid'])
+            .values_list("project_name", flat=True)
+            .first()
+        )
+        if project_name is None:
+            raise Project.DoesNotExist
+        content = (
+            Code.objects.filter(project_id=data['pid'])
+            .values_list("content", flat=True)
+            .first()
+        )
+        if content is None:
+            raise Code.DoesNotExist
 
         return Response({
             "code": content,
-            "name": project.project_name
+            "name": project_name
         })
     except (signing.BadSignature, signing.SignatureExpired, Project.DoesNotExist, Code.DoesNotExist):
         return Response({"error": "Snippet not found or expired"}, status=404)
@@ -280,13 +298,13 @@ def global_project_search(request):
         projects = Project.objects.filter(
             group__in=user_groups,
             project_name__icontains=query
-        ).select_related('group', 'code').annotate(
+        ).select_related('group').annotate(
             latest_update=Coalesce('code__updated_at', 'created_at')
         ).order_by('-latest_update')[:20]
 
         data = []
         for p in projects:
-            updated = p.code.updated_at if hasattr(p, 'code') and p.code else p.created_at
+            updated = p.latest_update
             data.append({
                 "id": p.id,
                 "project_name": p.project_name,

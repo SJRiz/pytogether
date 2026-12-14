@@ -5,7 +5,9 @@ from unittest.mock import AsyncMock, patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.db import connection
 from django.test import TestCase, TransactionTestCase
+from django.test.utils import CaptureQueriesContext
 
 from codes.consumers import YjsCodeConsumer
 from codes.models import Code
@@ -16,6 +18,7 @@ from utils.redis_helpers import (
     DIRTY_PROJECTS_SET,
     ydoc_epoch_key,
     ydoc_key,
+    ydoc_sv_key,
 )
 
 User = get_user_model()
@@ -45,6 +48,13 @@ class FakeRedis:
 
     def set(self, key, val):
         self.kv[key] = val
+        return True
+
+    def mget(self, *keys):
+        return [self.kv.get(k) for k in keys]
+
+    def mset(self, mapping):
+        self.kv.update(mapping)
         return True
 
     def delete(self, *keys):
@@ -95,6 +105,12 @@ class FakeAsyncRedis:
     async def set(self, key, val):
         return self.r.set(key, val)
 
+    async def mget(self, *keys):
+        return self.r.mget(*keys)
+
+    async def mset(self, mapping):
+        return self.r.mset(mapping)
+
     async def exists(self, key):
         return self.r.exists(key)
 
@@ -120,7 +136,7 @@ class YDocPersistenceTests(TestCase):
             doc.get_text("codetext").extend(txn, content)
         return Y.encode_state_as_update(doc)
 
-    def test_persist_ydoc_to_db_saves_content_state_and_epoch(self):
+    def test_persist_ydoc_to_db_saves_content_only_state_stays_in_redis(self):
         from utils import redis_helpers
 
         raw_bytes = self._encode_text_doc("print('saved')\n")
@@ -134,8 +150,40 @@ class YDocPersistenceTests(TestCase):
         self.assertTrue(ok)
         code = Code.objects.get(project=self.project)
         self.assertEqual(code.content, "print('saved')\n")
-        self.assertEqual(bytes(code.ydoc_state), raw_bytes)
-        self.assertEqual(code.ydoc_epoch, epoch)
+        # Redis-only state: Postgres must not receive the CRDT blob/epoch
+        self.assertIsNone(code.ydoc_state)
+        self.assertEqual(code.ydoc_epoch, "")
+
+    def test_persist_ydoc_to_db_skips_unchanged_without_db_queries(self):
+        from utils import redis_helpers
+
+        raw_bytes = self._encode_text_doc("print('same')\n")
+        self.fake_redis.set(ydoc_key(self.project.id), raw_bytes)
+        self.fake_redis.set(ydoc_epoch_key(self.project.id), b"epoch-same")
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            self.assertTrue(redis_helpers.persist_ydoc_to_db(self.project.id))
+            # Second persist of identical state must not touch Postgres at
+            # all: no SELECT of the blob, no rewrite.
+            with self.assertNumQueries(0):
+                self.assertTrue(redis_helpers.persist_ydoc_to_db(self.project.id))
+
+    def test_persist_ydoc_to_db_changed_state_updates_without_select(self):
+        from utils import redis_helpers
+
+        self.fake_redis.set(ydoc_key(self.project.id), self._encode_text_doc("x = 1\n"))
+        self.fake_redis.set(ydoc_epoch_key(self.project.id), b"epoch-1")
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            self.assertTrue(redis_helpers.persist_ydoc_to_db(self.project.id))
+
+            self.fake_redis.set(ydoc_key(self.project.id), self._encode_text_doc("x = 2\n"))
+            with CaptureQueriesContext(connection) as ctx:
+                self.assertTrue(redis_helpers.persist_ydoc_to_db(self.project.id))
+
+        sql = [q["sql"].lstrip().upper() for q in ctx.captured_queries]
+        self.assertTrue(any(q.startswith("UPDATE") for q in sql))
+        self.assertFalse(any(q.startswith("SELECT") for q in sql))
+        self.assertEqual(Code.objects.get(project=self.project).content, "x = 2\n")
 
     def test_persist_ydoc_to_db_enforces_70kb_cap(self):
         from utils import redis_helpers
@@ -199,7 +247,7 @@ class YjsConsumerAsyncTests(TransactionTestCase):
             doc.get_text("codetext").extend(txn, content)
         return Y.encode_state_as_update(doc)
 
-    def test_consumer_hydrates_from_db_after_redis_miss_without_new_epoch(self):
+    def test_consumer_inits_from_content_after_redis_miss_with_new_epoch(self):
         from codes import consumers
 
         raw_bytes = self._encode_text_doc("print('from db')\n")
@@ -216,8 +264,12 @@ class YjsConsumerAsyncTests(TransactionTestCase):
         with patch.object(consumers, "ASYNC_REDIS", self.fake_async_redis):
             loaded_bytes, sv_bytes, epoch = asyncio.run(consumer._get_or_create_ydoc_bundle())
 
-        self.assertEqual(loaded_bytes, raw_bytes)
-        self.assertEqual(epoch, "stable-epoch-123")
+        # State is rebuilt from durable text under a fresh epoch; the
+        # stale DB ydoc_state/epoch are ignored entirely.
+        doc = Y.YDoc()
+        Y.apply_update(doc, loaded_bytes)
+        self.assertEqual(str(doc.get_text("codetext")), "print('from db')\n")
+        self.assertNotEqual(epoch, "stable-epoch-123")
         self.assertTrue(len(sv_bytes) > 0)
 
     def test_consumer_rejects_70kb_update_without_corrupting_redis(self):
@@ -244,6 +296,72 @@ class YjsConsumerAsyncTests(TransactionTestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "size_limit")
         self.assertEqual(self.fake_redis.get(ydoc_key(self.project.id)), initial_bytes)
+
+    def test_bundle_uses_cached_state_vector_without_recomputing(self):
+        from codes import consumers
+
+        raw_bytes = self._encode_text_doc("print('cached')\n")
+        self.fake_redis.set(ydoc_key(self.project.id), raw_bytes)
+        self.fake_redis.set(ydoc_sv_key(self.project.id), b"cached-sv-sentinel")
+        self.fake_redis.set(ydoc_epoch_key(self.project.id), b"ep-sv")
+
+        consumer = YjsCodeConsumer()
+        consumer.project_id = self.project.id
+
+        with patch.object(consumers, "ASYNC_REDIS", self.fake_async_redis):
+            loaded_bytes, sv_bytes, epoch = asyncio.run(consumer._get_or_create_ydoc_bundle())
+
+        self.assertEqual(loaded_bytes, raw_bytes)
+        # Sentinel comes back verbatim: the bundle did not rebuild a YDoc to recompute it
+        self.assertEqual(sv_bytes, b"cached-sv-sentinel")
+        self.assertEqual(epoch, "ep-sv")
+
+    def test_bundle_backfills_missing_state_vector_once(self):
+        from codes import consumers
+
+        raw_bytes = self._encode_text_doc("print('backfill')\n")
+        self.fake_redis.set(ydoc_key(self.project.id), raw_bytes)
+        self.fake_redis.set(ydoc_epoch_key(self.project.id), b"ep-backfill")
+
+        consumer = YjsCodeConsumer()
+        consumer.project_id = self.project.id
+
+        with patch.object(consumers, "ASYNC_REDIS", self.fake_async_redis):
+            _, sv_bytes, _ = asyncio.run(consumer._get_or_create_ydoc_bundle())
+
+        doc = Y.YDoc()
+        Y.apply_update(doc, raw_bytes)
+        self.assertEqual(sv_bytes, Y.encode_state_vector(doc))
+        self.assertEqual(self.fake_redis.get(ydoc_sv_key(self.project.id)), sv_bytes)
+
+    def test_apply_update_caches_state_vector_matching_new_state(self):
+        from codes import consumers
+
+        initial_bytes = self._encode_text_doc("print('base')\n")
+        self.fake_redis.set(ydoc_key(self.project.id), initial_bytes)
+        self.fake_redis.set(ydoc_epoch_key(self.project.id), b"ep-apply")
+
+        doc = Y.YDoc()
+        Y.apply_update(doc, initial_bytes)
+        sv_before = Y.encode_state_vector(doc)
+        with doc.begin_transaction() as txn:
+            doc.get_text("codetext").extend(txn, "print('more')\n")
+        delta = Y.encode_state_as_update(doc, sv_before)
+
+        consumer = YjsCodeConsumer()
+        consumer.project_id = self.project.id
+
+        with patch.object(consumers, "ASYNC_REDIS", self.fake_async_redis):
+            ok, reason = asyncio.run(consumer._apply_update_to_redis_ydoc(self.project.id, delta))
+
+        self.assertTrue(ok, reason)
+        stored = self.fake_redis.get(ydoc_key(self.project.id))
+        check = Y.YDoc()
+        Y.apply_update(check, stored)
+        self.assertEqual(
+            self.fake_redis.get(ydoc_sv_key(self.project.id)),
+            Y.encode_state_vector(check),
+        )
 
     def test_consumer_rejects_connect_with_4000_while_draining(self):
         from codes import consumers

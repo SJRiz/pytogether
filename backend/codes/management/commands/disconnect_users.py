@@ -8,12 +8,12 @@ from utils.redis_helpers import SYNC_REDIS, ACTIVE_PROJECTS_SET
 
 
 class Command(BaseCommand):
-    help = "Disconnect active websockets, flush all dirty projects to DB, and reset Redis"
+    help = "Disconnect active websockets and snapshot dirty project text to DB (Redis CRDT state is kept)"
 
     def handle(self, *args, **options):
         self.stdout.write("Starting safe update")
 
-        # Block new WS handshakes during drain -> snapshot -> flushall so clients don't slip in
+        # Block new WS handshakes during drain -> snapshot so clients don't slip in
         SYNC_REDIS.set(DRAINING_KEY, "1", ex=30)
         try:
             # 1. Force disconnect all active websockets first so no new edits arrive mid-snapshot
@@ -47,17 +47,22 @@ class Command(BaseCommand):
             )
 
             if result["skipped"]:
+                # Not fatal anymore: CRDT state lives only in Redis and is
+                # NOT flushed, and skipped projects stay in the dirty set
+                # for the autosave drain. Text in Postgres may lag for
+                # these projects until the next successful persist.
                 self.stderr.write(
                     self.style.ERROR(
-                        f"Skipping Redis flushall because {len(result['skipped'])} project(s) failed to persist: {result['skipped']}"
+                        f"{len(result['skipped'])} project(s) failed to persist text "
+                        f"(state kept in Redis, dirty set retained): {result['skipped']}"
                     )
                 )
-                return
 
-            # 4. Safe to flush Redis now that CRDT state is persisted in Postgres
-            self.stdout.write("Flushing Redis...")
-            SYNC_REDIS.flushall()
-            self.stdout.write(self.style.SUCCESS("Redis flush complete"))
+            # 4. Do NOT flush Redis: it holds the only copy of CRDT state
+            # (Postgres stores durable text only). AOF + RDB on a named
+            # volume carry state across the container recreation, so
+            # reconnecting clients keep their epoch and history.
+            self.stdout.write(self.style.SUCCESS("Redis state retained (no flush)"))
             self.stdout.write(self.style.SUCCESS("Safe update procedure finished"))
         finally:
             try:

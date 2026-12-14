@@ -9,26 +9,24 @@ from urllib.parse import parse_qs
 from django.contrib.auth import get_user_model
 from django.conf import settings
 from django.core import signing
-from django.db import transaction
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from channels.db import database_sync_to_async
+from asgiref.sync import sync_to_async
 from y_py import YDoc, apply_update
 
 from projects.models import Project
 from codes.models import Code
 from utils.redis_helpers import (
     ydoc_key,
+    ydoc_sv_key,
     ydoc_epoch_key,
     ydoc_lock_key,
-    persist_lock_key,
     active_set_key,
     voice_room_key,
     user_profile_key,
-    persist_ydoc_to_db,
     ACTIVE_PROJECTS_SET,
     DIRTY_PROJECTS_SET,
     ASYNC_REDIS,
-    SYNC_REDIS,
 )
 from utils.daily_logger import (
     track_project_opened_async,
@@ -52,6 +50,26 @@ return val
 """
 
 DRAINING_KEY = "pytogether:draining"
+
+# Only materialize the full text for the size check when the encoded
+# state is within 10% of the cap. Below that, the text cannot exceed
+# the cap: Yjs update encoding stores inserted strings literally (no
+# compression), so encoded size >= current text byte size, with the 10%
+# band as headroom for encoding overhead differences. This removes a
+# full-document stringify (+ UTF-8 encode) from every edit -- the top
+# memory-churn candidate -- while keeping the exact cap check for
+# documents anywhere near the limit.
+TEXT_CHECK_GATE_BYTES = settings.MAX_MESSAGE_SIZE * 9 // 10
+
+
+def update_exceeds_size_cap(ydoc, new_bytes):
+    """Return (exceeds, text_byte_size_or_None) for the 70KB cap."""
+    if len(new_bytes) > settings.MAX_MESSAGE_SIZE:
+        return True, None
+    if len(new_bytes) <= TEXT_CHECK_GATE_BYTES:
+        return False, None
+    text_byte_size = len(str(ydoc.get_text("codetext")).encode("utf-8"))
+    return text_byte_size > settings.MAX_MESSAGE_SIZE, text_byte_size
 
 
 class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
@@ -88,7 +106,7 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
         await self.channel_layer.group_add(self.room, self.channel_name)
         await self.channel_layer.group_add("global_connection_group", self.channel_name)
 
-        # Reject new sockets while deploy drain/flushall is running so state isn't wiped mid-connect
+        # Reject new sockets while deploy drain is running so edits don't land mid-snapshot
         if await ASYNC_REDIS.exists(DRAINING_KEY):
             await self.channel_layer.group_discard(self.room, self.channel_name)
             await self.channel_layer.group_discard("global_connection_group", self.channel_name)
@@ -191,37 +209,31 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
                         },
                     )
 
-                # Flush Redis to Postgres right away if the room is empty
+                # Room empty: persist via Celery, not in this Daphne
+                # process (persist builds a YDoc + full text; Celery
+                # recycles its child every 100 tasks, Daphne never does).
+                # Mark dirty first: if enqueueing fails or Celery is
+                # down, the 60s autosave drain still saves the text.
                 remaining_users = await ASYNC_REDIS.hlen(active_set_key(self.project_id))
                 if remaining_users == 0:
                     await ASYNC_REDIS.srem(ACTIVE_PROJECTS_SET, str(self.project_id))
-                    await database_sync_to_async(self._flush_project_to_db_sync)()
+                    await ASYNC_REDIS.sadd(DIRTY_PROJECTS_SET, str(self.project_id))
+                    try:
+                        from codes.tasks import persist_project_on_disconnect
+                        await sync_to_async(persist_project_on_disconnect.delay, thread_sensitive=False)(
+                            self.project_id
+                        )
+                    except Exception as e:
+                        print(
+                            f"Could not enqueue disconnect persist for "
+                            f"project {self.project_id} (autosave will cover): {e}"
+                        )
 
         except Exception as e:
             print(f"Error during disconnect cleanup: {e}")
 
         await self.channel_layer.group_discard(self.room, self.channel_name)
         await self.channel_layer.group_discard("global_connection_group", self.channel_name)
-
-    def _flush_project_to_db_sync(self):
-        # Best-effort immediate flush on room empty, keeping Redis warm
-        pid = self.project_id
-        lock = SYNC_REDIS.lock(persist_lock_key(pid), timeout=10, blocking_timeout=2)
-        got = lock.acquire(blocking=True)
-        if not got:
-            SYNC_REDIS.sadd(DIRTY_PROJECTS_SET, str(pid))
-            return
-        try:
-            SYNC_REDIS.srem(DIRTY_PROJECTS_SET, str(pid))
-            persist_ydoc_to_db(pid)
-        except Exception as e:
-            print(f"Error flushing project {pid} on disconnect: {e}")
-            SYNC_REDIS.sadd(DIRTY_PROJECTS_SET, str(pid))
-        finally:
-            try:
-                lock.release()
-            except Exception:
-                pass
 
     async def force_disconnect(self, event):
         self.forced_disconnect = True
@@ -482,40 +494,35 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
             return False
         return project.group.group_members.filter(id=user.id).exists()
 
-    def _load_or_init_ydoc_from_db_sync(self, project_id):
-        # Load CRDT bytes/epoch from DB, or initialize a new YDoc from plain text
-        with transaction.atomic():
-            project = Project.objects.get(id=project_id)
-            code_obj, _ = Code.objects.select_for_update().get_or_create(project=project)
+    def _init_ydoc_from_content_sync(self, project_id):
+        """Initialize a fresh YDoc from durable plain text in Postgres.
 
-            if code_obj.ydoc_state:
-                stored_bytes = bytes(code_obj.ydoc_state)
-                try:
-                    test_doc = YDoc()
-                    apply_update(test_doc, stored_bytes)
-                    epoch = code_obj.ydoc_epoch or uuid.uuid4().hex
-                    if not code_obj.ydoc_epoch:
-                        code_obj.ydoc_epoch = epoch
-                        code_obj.save(update_fields=["ydoc_epoch"])
-                    return stored_bytes, epoch, False
-                except Exception as e:
-                    print(f"Corrupt DB ydoc_state for project {project_id}, rebuilding from content: {e}")
+        CRDT state lives only in Redis; this runs on a Redis miss (first
+        open, 24h TTL expiry, or Redis loss). It reads only the content
+        column -- never ydoc_state -- and mints a new epoch, so clients
+        holding pre-loss state get an epoch_mismatch / full sync instead
+        of silently merging against a rebuilt lineage. No DB write: the
+        new state is cached in Redis by the caller and its text is
+        already what Postgres holds.
+        """
+        text = (
+            Code.objects.filter(project_id=project_id)
+            .values_list("content", flat=True)
+            .first()
+        )
+        if text is None:
+            if not Project.objects.filter(id=project_id).exists():
+                raise Project.DoesNotExist
+            text = ""
 
-            text = code_obj.content or ""
-            new_ydoc = YDoc()
-            ytext = new_ydoc.get_text("codetext")
-            with new_ydoc.begin_transaction() as txn:
-                ytext.extend(txn, text)
+        new_ydoc = YDoc()
+        ytext = new_ydoc.get_text("codetext")
+        with new_ydoc.begin_transaction() as txn:
+            ytext.extend(txn, text)
 
-            new_bytes = Y.encode_state_as_update(new_ydoc)
-            epoch = uuid.uuid4().hex
-
-            if len(new_bytes) <= settings.MAX_MESSAGE_SIZE and len(text.encode("utf-8")) <= settings.MAX_MESSAGE_SIZE:
-                code_obj.ydoc_state = new_bytes
-                code_obj.ydoc_epoch = epoch
-                code_obj.save(update_fields=["ydoc_state", "ydoc_epoch"])
-
-            return new_bytes, epoch, True
+        new_bytes = Y.encode_state_as_update(new_ydoc)
+        epoch = uuid.uuid4().hex
+        return new_bytes, epoch, True, Y.encode_state_vector(new_ydoc)
 
     def _encode_sv_from_bytes(self, ydoc_bytes: bytes) -> bytes:
         doc = YDoc()
@@ -524,6 +531,7 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
 
     async def _apply_update_to_redis_ydoc(self, project_id, update_bytes: bytes):
         key = ydoc_key(project_id)
+        sv_key = ydoc_sv_key(project_id)
         epoch_redis_key = ydoc_epoch_key(project_id)
         lock_key = ydoc_lock_key(project_id)
 
@@ -531,8 +539,9 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
             async with ASYNC_REDIS.lock(lock_key, timeout=5, blocking_timeout=5):
                 cur = await ASYNC_REDIS.get(key)
                 if cur is None:
-                    cur, epoch, _ = await database_sync_to_async(self._load_or_init_ydoc_from_db_sync)(project_id)
-                    await ASYNC_REDIS.set(key, cur)
+                    cur, epoch, _, cur_sv = await database_sync_to_async(self._init_ydoc_from_content_sync)(project_id)
+                    # MSET is atomic: state and its state vector can never be read as a mismatched pair
+                    await ASYNC_REDIS.mset({key: cur, sv_key: cur_sv})
                     await ASYNC_REDIS.set(epoch_redis_key, epoch)
 
                 ydoc = YDoc()
@@ -545,16 +554,17 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
                     return False, "poison"
 
                 new_bytes = Y.encode_state_as_update(ydoc)
-                text_byte_size = len(str(ydoc.get_text("codetext")).encode("utf-8"))
-
-                if len(new_bytes) > settings.MAX_MESSAGE_SIZE or text_byte_size > settings.MAX_MESSAGE_SIZE:
+                exceeds_cap, text_byte_size = update_exceeds_size_cap(ydoc, new_bytes)
+                if exceeds_cap:
                     print(
                         f"Skipping update for project {project_id}: size exceeds 70 KB cap "
                         f"({len(new_bytes)} CRDT bytes / {text_byte_size} text bytes)"
                     )
                     return False, "size_limit"
 
-                await ASYNC_REDIS.set(key, new_bytes)
+                # ydoc is already built for this edit, so encoding its SV is cheap;
+                # caching it here is what lets connect/sync skip building a YDoc at all
+                await ASYNC_REDIS.mset({key: new_bytes, sv_key: Y.encode_state_vector(ydoc)})
                 if not await ASYNC_REDIS.exists(epoch_redis_key):
                     await ASYNC_REDIS.set(epoch_redis_key, uuid.uuid4().hex)
                 await ASYNC_REDIS.sadd(DIRTY_PROJECTS_SET, str(project_id))
@@ -575,36 +585,42 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
             return
 
     async def _get_or_create_ydoc_bundle(self):
-        # Fetch (ydoc_bytes, sv_bytes, doc_epoch) from Redis, or initialize under lock from DB
+        # Fetch (ydoc_bytes, sv_bytes, doc_epoch) from Redis, or initialize under lock from DB.
+        # The state vector is cached in Redis (written atomically with the state on every
+        # edit), so the hot path builds no YDoc. MGET reads the trio atomically, so a
+        # concurrent edit can't hand back a state/SV pair from two different versions.
         key = ydoc_key(self.project_id)
+        sv_key = ydoc_sv_key(self.project_id)
         epoch_redis_key = ydoc_epoch_key(self.project_id)
 
-        ydoc_bytes = await ASYNC_REDIS.get(key)
-        epoch_bytes = await ASYNC_REDIS.get(epoch_redis_key)
-
-        if ydoc_bytes and epoch_bytes:
-            return ydoc_bytes, self._encode_sv_from_bytes(ydoc_bytes), epoch_bytes.decode("utf-8")
+        ydoc_bytes, sv_bytes, epoch_bytes = await ASYNC_REDIS.mget(key, sv_key, epoch_redis_key)
+        if ydoc_bytes and sv_bytes and epoch_bytes:
+            return ydoc_bytes, sv_bytes, epoch_bytes.decode("utf-8")
 
         async with ASYNC_REDIS.lock(ydoc_lock_key(self.project_id), timeout=10, blocking_timeout=10):
-            ydoc_bytes = await ASYNC_REDIS.get(key)
-            epoch_bytes = await ASYNC_REDIS.get(epoch_redis_key)
+            ydoc_bytes, sv_bytes, epoch_bytes = await ASYNC_REDIS.mget(key, sv_key, epoch_redis_key)
 
             if ydoc_bytes and epoch_bytes:
-                return ydoc_bytes, self._encode_sv_from_bytes(ydoc_bytes), epoch_bytes.decode("utf-8")
+                if not sv_bytes:
+                    # Backfill once for projects cached before SV caching existed.
+                    # Under the edit lock, so no edit can slip in and be overwritten.
+                    sv_bytes = self._encode_sv_from_bytes(ydoc_bytes)
+                    await ASYNC_REDIS.set(sv_key, sv_bytes)
+                return ydoc_bytes, sv_bytes, epoch_bytes.decode("utf-8")
 
             if ydoc_bytes and not epoch_bytes:
                 epoch = uuid.uuid4().hex
-                await ASYNC_REDIS.set(epoch_redis_key, epoch)
+                sv_bytes = sv_bytes or self._encode_sv_from_bytes(ydoc_bytes)
+                await ASYNC_REDIS.mset({sv_key: sv_bytes, epoch_redis_key: epoch})
                 await ASYNC_REDIS.sadd(DIRTY_PROJECTS_SET, str(self.project_id))
-                return ydoc_bytes, self._encode_sv_from_bytes(ydoc_bytes), epoch
+                return ydoc_bytes, sv_bytes, epoch
 
-            new_bytes, epoch, created_fresh = await database_sync_to_async(self._load_or_init_ydoc_from_db_sync)(
-                self.project_id
-            )
-            await ASYNC_REDIS.set(key, new_bytes)
-            await ASYNC_REDIS.set(epoch_redis_key, epoch)
+            new_bytes, epoch, created_fresh, sv_bytes = await database_sync_to_async(
+                self._init_ydoc_from_content_sync
+            )(self.project_id)
+            await ASYNC_REDIS.mset({key: new_bytes, sv_key: sv_bytes, epoch_redis_key: epoch})
 
             if created_fresh:
                 await track_project_opened_async()
 
-            return new_bytes, self._encode_sv_from_bytes(new_bytes), epoch
+            return new_bytes, sv_bytes, epoch
