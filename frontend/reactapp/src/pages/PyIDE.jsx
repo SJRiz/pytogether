@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { jwtDecode } from "jwt-decode";
 import { saveAs } from 'file-saver';
@@ -9,7 +9,6 @@ import Anser from "anser";
 
 // CodeMirror
 import CodeMirror from "@uiw/react-codemirror";
-import { python } from "@codemirror/lang-python";
 import { StateField, StateEffect, Transaction, EditorState } from "@codemirror/state";
 import { Decoration, EditorView } from "@codemirror/view";
 import { pyTogetherEditorTheme } from "../editor/editorTheme";
@@ -32,6 +31,7 @@ import { ShareModal } from "../components/Modals/ShareModal";
 import { usePyRunner } from "../hooks/usePyRunner";
 import { useVoiceChat } from "../hooks/useVoiceChat";
 import { useSharedCanvas } from "../hooks/useSharedCanvas";
+import { usePythonEditor } from "../hooks/usePythonEditor";
 import {
   loadPersistedYDoc,
   savePersistedYDoc,
@@ -109,7 +109,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     localStorage.setItem('consoleShowTimestamps', String(showTimestamps));
   }, [showTimestamps]);
 
-  const deletionWarningFilter = EditorState.transactionFilter.of(tr => {
+  const deletionWarningFilter = useMemo(() => EditorState.transactionFilter.of(tr => {
     const userEvent = tr.annotation(Transaction.userEvent);
     if (userEvent === "confirmed_large_deletion") return tr;
 
@@ -132,7 +132,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       return [];
     }
     return tr;
-  });
+  }), []);
 
   // Refs
   const ydocRef = useRef(null);
@@ -259,9 +259,29 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
   const runner = usePyRunner();
   const voice = useVoiceChat(wsRef, myUserId);
   const canvas = useSharedCanvas(ydocRef, isConnected, isSynced, docRevision);
+  const pyEditor = usePythonEditor(editorViewRef);
 
   runnerRef.current = runner;
   voiceRef.current = voice;
+
+  useEffect(() => {
+    if (isSynced && ytextRef.current) {
+      pyEditor.applyDetectedIndent(ytextRef.current.toString());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isSynced, docRevision]);
+
+  const editorExtensions = useMemo(() => {
+    if (!isSynced || !ytextRef.current || !awarenessRef.current) {
+      return [];
+    }
+    return [
+      ...pyEditor.baseExtensions,
+      yCollab(ytextRef.current, awarenessRef.current, { undoManager: codeUndoManagerRef.current }),
+      errorLineField,
+      deletionWarningFilter,
+    ];
+  }, [isSynced, docRevision, pyEditor.baseExtensions, deletionWarningFilter]);
 
   // Global error boundary for CodeMirror crashes
   useEffect(() => {
@@ -1358,17 +1378,13 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
               className="h-full text-sm"
               value={ytextRef.current.toString()}
               theme={pyTogetherEditorTheme}
-              extensions={[
-                python(),
-                yCollab(ytextRef.current, awarenessRef.current, { undoManager: codeUndoManagerRef.current }),
-                errorLineField,
-                deletionWarningFilter
-              ]}
+              extensions={editorExtensions}
               onChange={(value) => {
                 if (!ytextRef.current && !isConnected) setCode(value);
               }}
               onCreateEditor={(view) => {
                 editorViewRef.current = view;
+                pyEditor.syncEditorIndentOnCreate(view);
               }}
               basicSetup={{
                 lineNumbers: true,
@@ -1602,6 +1618,8 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         onRun={() => runner.runCode(ytextRef.current ? ytextRef.current.toString() : code)}
         onStop={runner.stopCode}
         onDownloadOption={handleDownload}
+        indentSize={pyEditor.indentSize}
+        onToggleIndent={pyEditor.toggleIndentSize}
       />
 
       <ShareModal

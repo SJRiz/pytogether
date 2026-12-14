@@ -30,6 +30,10 @@ export default function CodeLayout({
   // Download/Menu
   onDownloadOption,
 
+  // Editor toolbar
+  indentSize,
+  onToggleIndent,
+
   // Custom logic
   onClearPlot,
   displayTitle = "Plot"
@@ -359,11 +363,23 @@ export default function CodeLayout({
 
         {/* EDITOR AREA */}
         <div className={`flex ${isMobile ? 'flex-1 min-h-0' : 'flex-1'} flex-col ${isMobile ? 'border-b' : 'border-r'} border-gray-700 min-w-0 relative`}>
-          <div className="bg-gray-800 px-3 md:px-4 py-2 border-b border-gray-700 flex items-center justify-between z-20 flex-shrink-0">
+          <div className="bg-gray-800 px-3 md:px-4 py-2 border-b border-gray-700 flex items-center justify-between gap-2 z-20 flex-shrink-0">
             <h2 className="text-xs md:text-sm font-medium text-gray-300">main.py</h2>
             <div className="flex items-center space-x-2">
-              <div className={`h-2 w-2 rounded-full ${isConnected ? 'bg-green-400' : 'bg-orange-400'}`}></div>
-              <span className="text-xs text-gray-500">{isConnected ? 'Synced' : 'Modified'}</span>
+              {typeof indentSize === 'number' && onToggleIndent && (
+                <button
+                  type="button"
+                  onClick={onToggleIndent}
+                  className="px-2 py-1 text-xs font-mono rounded bg-gray-700/80 hover:bg-gray-600 text-gray-300 transition-colors cursor-pointer"
+                  title="Toggle indentation (2 or 4 spaces)"
+                >
+                  Spaces: {indentSize}
+                </button>
+              )}
+              <div className="flex items-center space-x-1.5 pl-1">
+                <div className={`h-2 w-2 rounded-full ${isConnected ? 'bg-green-400' : 'bg-orange-400'}`}></div>
+                <span className="text-xs text-gray-500">{isConnected ? 'Synced' : 'Modified'}</span>
+              </div>
             </div>
           </div>
 
