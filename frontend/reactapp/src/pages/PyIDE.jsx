@@ -173,9 +173,9 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
   // Look for the token in the URL first. Fallback to state just in case.
   const shareToken = searchParams.get("shareToken") || location.state?.shareToken;
 
-  // Save session for "Welcome back"
+  // Save session for "Welcome back" only after confirming project synced
   useEffect(() => {
-    if (groupId && projectId) {
+    if (isSynced && groupId && projectId) {
       const projectData = {
         groupId,
         projectId,
@@ -185,7 +185,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
 
       localStorage.setItem('previousProjectData', JSON.stringify(projectData));
     }
-  }, [groupId, projectId, projectName, shareToken]);
+  }, [isSynced, groupId, projectId, projectName, shareToken]);
 
   useEffect(() => {
     if (!location.state?.projectName && groupId && projectId) {
@@ -219,13 +219,25 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         } catch (err) {
           console.error("Failed to fetch project details", err);
           let fallbackName = "Unknown Project";
-          try {
-            const cached = JSON.parse(localStorage.getItem('previousProjectData') || 'null');
-            if (cached && String(cached.projectId) === String(projectId) && cached.projectName) {
-              fallbackName = cached.projectName;
+          const status = err?.response?.status;
+          if (status === 404 || status === 403) {
+            try {
+              const stored = JSON.parse(localStorage.getItem('previousProjectData') || 'null');
+              if (stored && String(stored.projectId) === String(projectId)) {
+                localStorage.removeItem('previousProjectData');
+              }
+            } catch (storageErr) {
+              console.error("Failed to clear stale previousProjectData", storageErr);
             }
-          } catch {
-            // ignore storage parse error
+          } else {
+            try {
+              const cached = JSON.parse(localStorage.getItem('previousProjectData') || 'null');
+              if (cached && String(cached.projectId) === String(projectId) && cached.projectName) {
+                fallbackName = cached.projectName;
+              }
+            } catch {
+              // ignore storage parse error
+            }
           }
           setProjectName(fallbackName);
           setTempName(fallbackName);
@@ -691,6 +703,14 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       // Auth rejections: allow one refresh retry for expired JWT (4001), never for 4003
       if (closeCode === 4003) {
         await clearPersistedYDoc(projectId);
+        try {
+          const stored = JSON.parse(localStorage.getItem('previousProjectData') || 'null');
+          if (stored && String(stored.projectId) === String(projectId)) {
+            localStorage.removeItem('previousProjectData');
+          }
+        } catch (storageErr) {
+          console.error("Failed to clear stale previousProjectData", storageErr);
+        }
         voiceRef.current?.leaveCall();
         navigate("/home");
         return;
