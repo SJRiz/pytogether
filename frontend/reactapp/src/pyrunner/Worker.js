@@ -26,6 +26,11 @@ import base64
 import sys
 import inspect
 import os
+import ast
+import asyncio
+import builtins
+import collections.abc
+import time
 
 warnings.filterwarnings(
     "ignore",
@@ -185,21 +190,259 @@ def _flush_shims():
         import tkinter_web_bridge
         tkinter_web_bridge.flush_run()
 
-def check_entry(entry, callback):
+_ORIG_ASYNCIO_RUN = asyncio.run
+_ORIG_ASYNCIO_SLEEP = asyncio.sleep
+_ACTIVE_ASYNC_TASK = None
+_USER_CANCELLED = False
+_RUN_ACTIVE = False
+_PENDING_ASYNCIO_RUNS = []
+_ASYNCIO_HOOKS_INSTALLED = False
+
+class _AsyncioAliasCollector(ast.NodeVisitor):
+    def __init__(self):
+        self.asyncio_aliases = {"asyncio"}
+        self.run_aliases = set()
+
+    def visit_FunctionDef(self, node):
+        pass
+
+    def visit_AsyncFunctionDef(self, node):
+        pass
+
+    def visit_ClassDef(self, node):
+        pass
+
+    def visit_Import(self, node):
+        for alias in node.names:
+            if alias.name == "asyncio":
+                self.asyncio_aliases.add(alias.asname or "asyncio")
+
+    def visit_ImportFrom(self, node):
+        if node.module == "asyncio":
+            for alias in node.names:
+                if alias.name == "run":
+                    self.run_aliases.add(alias.asname or "run")
+                elif alias.name == "*":
+                    self.run_aliases.add("run")
+
+class _TopLevelAsyncioRunRewriter(ast.NodeTransformer):
+    def __init__(self, asyncio_aliases, run_aliases):
+        self.asyncio_aliases = asyncio_aliases
+        self.run_aliases = run_aliases
+        self.changed = False
+
+    def visit_FunctionDef(self, node):
+        return node
+
+    def visit_AsyncFunctionDef(self, node):
+        return node
+
+    def visit_ClassDef(self, node):
+        return node
+
+    def visit_Lambda(self, node):
+        return node
+
+    def visit_GeneratorExp(self, node):
+        return node
+
+    def visit_Await(self, node):
+        node.value = self.visit(node.value)
+        if isinstance(node.value, ast.Await):
+            return node.value
+        return node
+
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        is_match = False
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "run"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in self.asyncio_aliases
+        ):
+            is_match = True
+        elif (
+            isinstance(node.func, ast.Name)
+            and node.func.id in self.run_aliases
+        ):
+            is_match = True
+
+        if not is_match:
+            return node
+
+        self.changed = True
+        wrapper_call = ast.Call(
+            func=ast.Name(id="__pytogether_run_call__", ctx=ast.Load()),
+            args=[node.func] + list(node.args),
+            keywords=list(node.keywords),
+        )
+        ast.copy_location(wrapper_call, node)
+        await_node = ast.Await(value=wrapper_call)
+        ast.copy_location(await_node, node)
+        return await_node
+
+def _maybe_rewrite_asyncio_run(source_code, filename):
+    if "asyncio" not in source_code and "run" not in source_code:
+        return None
+    try:
+        tree = ast.parse(source_code, filename=filename, mode="exec")
+    except SyntaxError:
+        return None
+    collector = _AsyncioAliasCollector()
+    collector.visit(tree)
+    rewriter = _TopLevelAsyncioRunRewriter(
+        collector.asyncio_aliases,
+        collector.run_aliases,
+    )
+    new_tree = rewriter.visit(tree)
+    if not rewriter.changed:
+        return None
+    ast.fix_missing_locations(new_tree)
+    return compile(
+        new_tree,
+        filename,
+        "exec",
+        flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT,
+        dont_inherit=True,
+    )
+
+async def _pytogether_await_run(main, **kwargs):
+    if not asyncio.iscoroutine(main):
+        raise ValueError(f"a coroutine was expected, got {main!r}")
+    return await main
+
+async def _pytogether_run_call(callee, *args, **kwargs):
+    if callee is _patched_asyncio_run or callee is _ORIG_ASYNCIO_RUN:
+        return await _pytogether_await_run(*args, **kwargs)
+    return callee(*args, **kwargs)
+
+def _patched_asyncio_run(main, **kwargs):
+    if _RUN_ACTIVE:
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None:
+            if not asyncio.iscoroutine(main):
+                raise ValueError(f"a coroutine was expected, got {main!r}")
+            task = asyncio.ensure_future(main)
+            _PENDING_ASYNCIO_RUNS.append(task)
+            return task
+    return _ORIG_ASYNCIO_RUN(main, **kwargs)
+
+async def _pytogether_sleep(*args, **kwargs):
+    if _RUN_ACTIVE and default_runner.output_buffer.parts:
+        delay = args[0] if args else kwargs.get("delay", 0)
+        if delay and delay > 0:
+            default_runner.output_buffer.flush()
+        elif time.time() - (default_runner.output_buffer.last_time or 0) > 0.05:
+            default_runner.output_buffer.flush()
+    return await _ORIG_ASYNCIO_SLEEP(*args, **kwargs)
+
+def _install_asyncio_hooks():
+    global _ASYNCIO_HOOKS_INSTALLED
+    if _ASYNCIO_HOOKS_INSTALLED:
+        return
+    asyncio.run = _patched_asyncio_run
+    asyncio.sleep = _pytogether_sleep
+    builtins.__pytogether_run_call__ = _pytogether_run_call
+    _ASYNCIO_HOOKS_INSTALLED = True
+
+def _is_stop_requested():
+    if _USER_CANCELLED:
+        return True
+    try:
+        import _pytogether_bridge
+        b = _pytogether_bridge._get_bridge()
+        if b is not None and b.isInterrupted():
+            b.clearInterruptBuffer()
+            return True
+        return False
+    except Exception:
+        return False
+
+def _cancel_active_task():
+    global _USER_CANCELLED
+    _USER_CANCELLED = True
+    try:
+        import _pytogether_bridge
+        b = _pytogether_bridge._get_bridge()
+        if b is not None:
+            b.clearInterruptBuffer()
+    except Exception:
+        pass
+    if _ACTIVE_ASYNC_TASK is not None and not _ACTIVE_ASYNC_TASK.done():
+        _ACTIVE_ASYNC_TASK.cancel()
+    for t in _PENDING_ASYNCIO_RUNS:
+        if not t.done():
+            t.cancel()
+
+async def check_entry(entry, callback):
+    global _ACTIVE_ASYNC_TASK, _USER_CANCELLED, _RUN_ACTIVE, _PENDING_ASYNCIO_RUNS
     code_to_run = entry.input
     default_runner.set_filename("/main.py")
     default_runner.set_callback(callback)
 
     _ensure_gui_bridges()
     _reset_shims()
-    
+    _install_asyncio_hooks()
+
+    _USER_CANCELLED = False
+    _PENDING_ASYNCIO_RUNS = []
+    _RUN_ACTIVE = True
+    baseline_tasks = set(asyncio.all_tasks())
+    current_task = asyncio.current_task()
+    if current_task is not None:
+        baseline_tasks.add(current_task)
+
+    async def _run_body():
+        code_obj = default_runner.pre_run(code_to_run, "exec", top_level_await=True)
+        if code_obj is not None:
+            rewritten = _maybe_rewrite_asyncio_run(code_to_run, default_runner.filename)
+            if rewritten is not None:
+                code_obj = rewritten
+        with default_runner._execute_context():
+            try:
+                if code_obj:
+                    result = default_runner.execute(code_obj, mode="exec")
+                    while isinstance(result, collections.abc.Awaitable):
+                        result = await result
+                    while _PENDING_ASYNCIO_RUNS:
+                        pending_task = _PENDING_ASYNCIO_RUNS.pop(0)
+                        await pending_task
+                    return result
+            except (asyncio.CancelledError, KeyboardInterrupt):
+                if not _is_stop_requested():
+                    raise
+        return None
+
+    _ACTIVE_ASYNC_TASK = asyncio.create_task(_run_body())
     try:
-        result = default_runner.run(code_to_run)
-        _flush_shims()
+        result = await _ACTIVE_ASYNC_TASK
+        if not _is_stop_requested():
+            _flush_shims()
+        return result
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        if not _is_stop_requested():
+            raise
+        return None
     finally:
+        _ACTIVE_ASYNC_TASK = None
+        _RUN_ACTIVE = False
         sys.settrace(None)
-    
-    return result
+        leftover = [
+            t for t in (set(asyncio.all_tasks()) - baseline_tasks)
+            if not t.done()
+        ]
+        for t in leftover:
+            t.cancel()
+        if leftover:
+            try:
+                await asyncio.wait(leftover, timeout=0.1)
+            except Exception:
+                pass
+        _PENDING_ASYNCIO_RUNS = []
 `;
 
 function installShims(pyodide) {
@@ -242,12 +485,24 @@ function createBridgeForRun(extras, uiCallback, uiMeta) {
     }
   };
 
+  let interruptedSeen = false;
+
   return {
     flushUi() {
       return Promise.all([...pendingUi]);
     },
     isInterrupted() {
-      return reader.isInterrupted();
+      if (interruptedSeen) return true;
+      if (reader.isInterrupted()) {
+        interruptedSeen = true;
+        return true;
+      }
+      return false;
+    },
+    clearInterruptBuffer() {
+      if (extras.interruptBuffer) {
+        extras.interruptBuffer[0] = 0;
+      }
     },
     pollEvents(waitMs) {
       const events = reader.pollEvents(waitMs, (ms) => extras.syncSleep(ms));
@@ -366,11 +621,12 @@ async function init() {
 
 const runCode = pyodideExpose(
   async function (extras, entry, outputCallback, inputCallback, uiCallback, uiMeta) {
-    let outputPromise;
+    let outputPromise = Promise.resolve();
     const callback = makeRunnerCallback(extras, {
       input: () => inputCallback(),
       output: (parts) => {
-        outputPromise = outputCallback(parts);
+        const next = Promise.resolve(outputCallback(parts));
+        outputPromise = Promise.all([outputPromise, next]);
       },
     });
 
@@ -420,16 +676,40 @@ const runCode = pyodideExpose(
       }
 
       const check_entry = pyodide.globals.get("check_entry");
+      const cancel_active_task = pyodide.globals.get("_cancel_active_task");
+      let cancelSignalled = false;
+      const watchdogId = setInterval(() => {
+        if (!cancelSignalled && globalThis.__pytogetherBridge.isInterrupted()) {
+          cancelSignalled = true;
+          globalThis.__pytogetherBridge.clearInterruptBuffer();
+          try {
+            cancel_active_task();
+          } catch (e) {
+            console.error("Failed to cancel async task:", e);
+          }
+        }
+      }, 25);
 
       try {
-        const result = check_entry(entry, callback);
+        const result = await check_entry(entry, callback);
         await outputPromise;
         await globalThis.__pytogetherBridge.flushUi();
         if (result && typeof result.toJs === "function") {
-          return result.toJs({ dict_converter: Object.fromEntries });
+          const converted = result.toJs({ dict_converter: Object.fromEntries });
+          if (typeof result.destroy === "function") {
+            result.destroy();
+          }
+          return converted;
         }
         return result;
       } finally {
+        clearInterval(watchdogId);
+        if (typeof cancel_active_task?.destroy === "function") {
+          cancel_active_task.destroy();
+        }
+        if (typeof check_entry?.destroy === "function") {
+          check_entry.destroy();
+        }
         if (extras.interruptBuffer) {
           pyodide.setInterruptBuffer(undefined);
         }

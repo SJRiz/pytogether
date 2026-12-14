@@ -105,9 +105,11 @@ function handleUiBridgeFetch(event) {
   return true;
 }
 
+const handleSyncMessageFetch = serviceWorkerFetchListener();
+
 addEventListener('fetch', (event) => {
   if (handleUiBridgeFetch(event)) return;
-  serviceWorkerFetchListener()(event);
+  if (handleSyncMessageFetch(event)) return;
 });
 
 clientsClaim();
