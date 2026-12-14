@@ -573,7 +573,13 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       };
     };
 
-    const replaceYDocForNewEpoch = (serverStateBytes, serverSvBytes, newEpoch, preservedOfflineText) => {
+    const replaceYDocForNewEpoch = (
+      serverStateBytes,
+      serverSvBytes,
+      newEpoch,
+      preservedOfflineText,
+      preservedOfflineDrawings = null
+    ) => {
       const prevUserAwareness = awarenessRef.current?.getLocalState()?.user || null;
       docCleanupRef.current?.();
       pendingUpdatesRef.current = [];
@@ -593,9 +599,18 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         awarenessRef.current.setLocalStateField("user", prevUserAwareness);
       }
 
+      let restored = false;
       if (preservedOfflineText !== null && preservedOfflineText !== freshDoc.getText('codetext').toString()) {
         applyTextReplacement(freshDoc, preservedOfflineText, 'epoch-recovery');
-      } else {
+        restored = true;
+      }
+      if (preservedOfflineDrawings && preservedOfflineDrawings.length > 0 && freshDoc.getArray('drawings').length === 0) {
+        freshDoc.transact(() => {
+          freshDoc.getArray('drawings').push(preservedOfflineDrawings);
+        }, 'epoch-recovery');
+        restored = true;
+      }
+      if (!restored) {
         hasUnsyncedEditsRef.current = false;
         refreshUnsentCount();
         scheduleIdbSave(false, true);
@@ -909,7 +924,8 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
                   serverPayloadBytes,
                   serverSvBytes,
                   res.docEpoch,
-                  res.preservedOfflineText
+                  res.preservedOfflineText,
+                  res.preservedOfflineDrawings
                 );
                 isSyncedRef.current = true;
                 setIsSynced(true);
@@ -1083,7 +1099,11 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     docCleanupRef.current = bindYDocInstance(initialDoc, { initialEpoch: null, initialUnsynced: false });
 
     const handleVisibilityOrPageHide = (event) => {
-      if (event?.type === 'pagehide' || document.visibilityState === 'hidden') {
+      if (
+        event?.type === 'pagehide' ||
+        event?.type === 'beforeunload' ||
+        document.visibilityState === 'hidden'
+      ) {
         if (hasUnsyncedEditsRef.current && ydocRef.current) {
           saveEmergencyLocalBackup(projectId, {
             state: Y.encodeStateAsUpdate(ydocRef.current),
@@ -1115,6 +1135,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     };
 
     window.addEventListener('pagehide', handleVisibilityOrPageHide);
+    window.addEventListener('beforeunload', handleVisibilityOrPageHide);
     document.addEventListener('visibilitychange', handleVisibilityOrPageHide);
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
@@ -1140,6 +1161,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     return () => {
       isUnmountingRef.current = true;
       window.removeEventListener('pagehide', handleVisibilityOrPageHide);
+      window.removeEventListener('beforeunload', handleVisibilityOrPageHide);
       document.removeEventListener('visibilitychange', handleVisibilityOrPageHide);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);

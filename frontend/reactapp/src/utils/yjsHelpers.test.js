@@ -126,6 +126,34 @@ test('reconcileServerSync prevents text duplication on epoch mismatch and preser
   assert.equal(replacementDoc.getText('codetext').toString(), 'a = 1\nb = 2\nc = 3\n');
 });
 
+test('reconcileServerSync preserves unsynced offline drawings across epoch mismatch', () => {
+  const oldServer = new Y.Doc();
+  oldServer.getText('codetext').insert(0, 'x = 1\n');
+
+  const clientDoc = new Y.Doc();
+  Y.applyUpdate(clientDoc, Y.encodeStateAsUpdate(oldServer), 'server');
+  clientDoc.getArray('drawings').push([
+    { type: 'draw', color: '#EF4444', width: 2, points: [{ x: 1, y: 2 }, { x: 10, y: 20 }] },
+    { type: 'draw', color: '#EF4444', width: 2, points: [{ x: 1, y: 2 }], _liveId: 'live_temp' },
+  ]);
+
+  const newServer = new Y.Doc();
+  newServer.getText('codetext').insert(0, 'x = 1\n');
+
+  const res = reconcileServerSync({
+    ydoc: clientDoc,
+    currentEpoch: 'epoch-1',
+    serverPayloadBytes: Y.encodeStateAsUpdate(newServer),
+    serverSvBytes: Y.encodeStateVector(newServer),
+    serverEpoch: 'epoch-2',
+    hasUnsyncedEdits: true,
+  });
+
+  assert.equal(res.action, 'replace_epoch');
+  assert.equal(res.preservedOfflineDrawings?.length, 1);
+  assert.equal(res.preservedOfflineDrawings[0].color, '#EF4444');
+});
+
 test('mergePendingUpdates collapses multiple updates cleanly', () => {
   const d = new Y.Doc();
   const updates = [];

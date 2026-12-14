@@ -104,10 +104,12 @@ export function reconcileServerSync({
   );
 
   if (epochChanged) {
+    const drawings = ydoc.getArray('drawings').toArray().filter((d) => !d?._liveId);
     return {
       action: 'replace_epoch',
       docEpoch: serverEpoch || null,
       preservedOfflineText: hasUnsyncedEdits ? ydoc.getText('codetext').toString() : null,
+      preservedOfflineDrawings: hasUnsyncedEdits && drawings.length > 0 ? drawings : null,
       missingForServer: null,
     };
   }
