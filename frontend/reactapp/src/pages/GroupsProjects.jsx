@@ -1,7 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import api from "../../axiosConfig";
 import { useNavigate } from "react-router-dom";
-import { LogOut, Coffee, Github, Mail, Search, Folder, ArrowRight, X } from "lucide-react";
+import { LogOut, Coffee, Github, Mail, Search, Folder, ArrowRight, X, User, ChevronDown, Trash2 } from "lucide-react";
 import { MainContent } from "../components/MainContent";
 
 // Modal components
@@ -12,7 +12,8 @@ import {
     CreateProjectModal,
     EditProjectModal,
     AccessCodeModal,
-    ConfirmModal
+    ConfirmModal,
+    DeleteAccountModal
 } from "../components/Modals";
 import FeedbackModal from "../components/FeedbackModal";
 import SearchBar from "../components/SearchBar";
@@ -32,6 +33,11 @@ export default function GroupsAndProjectsPage() {
     const [showAccessCodeModal, setShowAccessCodeModal] = useState(null);
     const [showFeedbackModal, setShowFeedbackModal] = useState(false);
     const [showConfirmModal, setShowConfirmModal] = useState({ show: false, type: '', data: null });
+    const [showAccountMenu, setShowAccountMenu] = useState(false);
+    const [showDeleteAccountModal, setShowDeleteAccountModal] = useState(false);
+    const [isDeletingAccount, setIsDeletingAccount] = useState(false);
+    const [deleteAccountError, setDeleteAccountError] = useState("");
+    const accountMenuRef = useRef(null);
     const [newGroupName, setNewGroupName] = useState("");
     const [editGroupName, setEditGroupName] = useState("");
     const [accessCode, setAccessCode] = useState("");
@@ -52,7 +58,25 @@ export default function GroupsAndProjectsPage() {
 
     document.title = 'PyTogether';
 
+    useEffect(() => {
+        const handleClickOutside = (e) => {
+            if (accountMenuRef.current && !accountMenuRef.current.contains(e.target)) {
+                setShowAccountMenu(false);
+            }
+        };
+        const handleKeyDown = (e) => {
+            if (e.key === "Escape") setShowAccountMenu(false);
+        };
+        document.addEventListener("mousedown", handleClickOutside);
+        document.addEventListener("keydown", handleKeyDown);
+        return () => {
+            document.removeEventListener("mousedown", handleClickOutside);
+            document.removeEventListener("keydown", handleKeyDown);
+        };
+    }, []);
+
     const handleLogout = async () => {
+        setShowAccountMenu(false);
         try {
             await api.post("/api/auth/logout/", {}, { withCredentials: true });
         } catch (err) {
@@ -69,6 +93,29 @@ export default function GroupsAndProjectsPage() {
             } else {
                 navigate("/login");
             }
+        }
+    };
+
+    const handleDeleteAccount = async () => {
+        setIsDeletingAccount(true);
+        setDeleteAccountError("");
+        try {
+            await api.delete("/api/auth/delete-account/", { withCredentials: true });
+            sessionStorage.clear();
+            localStorage.removeItem("previousProjectData");
+            localStorage.removeItem("previousGroupData");
+            localStorage.removeItem("pytogether_feedback_submitted");
+            localStorage.removeItem("pytogether_dashboard_visits");
+            instance.setActiveAccount(null);
+            setShowDeleteAccountModal(false);
+            navigate("/login");
+        } catch (err) {
+            console.error("Delete account failed", err);
+            setDeleteAccountError(
+                err.response?.data?.detail || "Failed to delete account. Please try again."
+            );
+        } finally {
+            setIsDeletingAccount(false);
         }
     };
 
@@ -399,10 +446,50 @@ export default function GroupsAndProjectsPage() {
 
                         
 
-                        <button onClick={handleLogout} className="bg-white text-black hover:bg-slate-200 px-4 py-2 rounded-full text-sm font-bold transition-colors">
-                            Sign Out
-                            <LogOut className="inline-block w-4 h-4 ml-2" />
-                        </button>
+                        <div className="relative" ref={accountMenuRef}>
+                            <button
+                                type="button"
+                                onClick={() => setShowAccountMenu(prev => !prev)}
+                                aria-expanded={showAccountMenu}
+                                aria-haspopup="menu"
+                                className="flex items-center gap-2 bg-white text-black hover:bg-slate-200 px-4 py-2 rounded-full text-sm font-bold transition-colors cursor-pointer"
+                            >
+                                <User className="w-4 h-4" />
+                                <span>Account</span>
+                                <ChevronDown className={`w-4 h-4 transition-transform duration-150 ${showAccountMenu ? 'rotate-180' : ''}`} />
+                            </button>
+
+                            {showAccountMenu && (
+                                <div
+                                    role="menu"
+                                    className="absolute right-0 mt-2 w-48 bg-gray-800 border border-gray-700 rounded-xl shadow-2xl overflow-hidden z-50 animate-scaleIn"
+                                >
+                                    <button
+                                        type="button"
+                                        role="menuitem"
+                                        onClick={handleLogout}
+                                        className="w-full flex items-center gap-2.5 px-4 py-2.5 text-sm font-medium text-gray-200 hover:bg-gray-700/80 transition-colors text-left"
+                                    >
+                                        <LogOut className="w-4 h-4 text-gray-400" />
+                                        <span>Sign Out</span>
+                                    </button>
+                                    <div className="h-px bg-gray-700" />
+                                    <button
+                                        type="button"
+                                        role="menuitem"
+                                        onClick={() => {
+                                            setShowAccountMenu(false);
+                                            setDeleteAccountError("");
+                                            setShowDeleteAccountModal(true);
+                                        }}
+                                        className="w-full flex items-center gap-2.5 px-4 py-2.5 text-sm font-medium text-red-400 hover:bg-red-500/15 hover:text-red-300 transition-colors text-left"
+                                    >
+                                        <Trash2 className="w-4 h-4" />
+                                        <span>Delete Account</span>
+                                    </button>
+                                </div>
+                            )}
+                        </div>
                     </div>
                 </div>
             </div>
@@ -527,6 +614,19 @@ export default function GroupsAndProjectsPage() {
             <FeedbackModal
                 isOpen={showFeedbackModal}
                 onClose={() => setShowFeedbackModal(false)}
+            />
+
+            <DeleteAccountModal
+                isOpen={showDeleteAccountModal}
+                isDeleting={isDeletingAccount}
+                error={deleteAccountError}
+                onClose={() => {
+                    if (!isDeletingAccount) {
+                        setShowDeleteAccountModal(false);
+                        setDeleteAccountError("");
+                    }
+                }}
+                onConfirm={handleDeleteAccount}
             />
 
             {/* Animation styles */}
