@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import * as Y from 'yjs';
 
-export function useSharedCanvas(ydocRef, isConnected, isSynced) {
+export function useSharedCanvas(ydocRef, isConnected, isSynced, docRevision = 0) {
   const [drawingMode, setDrawingMode] = useState('none');
   const [drawColor, setDrawColor] = useState('#EF4444');
   const [showDrawings, setShowDrawings] = useState(true);
@@ -20,9 +20,9 @@ export function useSharedCanvas(ydocRef, isConnected, isSynced) {
   const flushIntervalRef = useRef(null);
   const liveStrokeIdRef = useRef(null);
 
-  // Initialize Y.js drawings
+  // Initialize Y.js drawings (kept alive across transient socket disconnects)
   useEffect(() => {
-    if (!ydocRef.current || !isConnected) return;
+    if (!ydocRef.current || !isSynced) return;
     
     const ydrawings = ydocRef.current.getArray('drawings');
     ydrawingsRef.current = ydrawings;
@@ -37,7 +37,7 @@ export function useSharedCanvas(ydocRef, isConnected, isSynced) {
       ydrawings.unobserve(observer);
       if (drawingUndoManagerRef.current) drawingUndoManagerRef.current.destroy();
     };
-  }, [ydocRef, isConnected]);
+  }, [ydocRef, isSynced, docRevision]);
 
   // Clean up live stroke interval on unmount
   useEffect(() => {

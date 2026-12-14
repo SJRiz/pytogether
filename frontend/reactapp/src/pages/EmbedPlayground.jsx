@@ -1,21 +1,22 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import { useParams } from "react-router-dom";
-import { Play, Square, Terminal, GripVertical, Send, Pencil, Eraser, Highlighter, RotateCcw, RotateCw, Trash2, Eye, EyeOff, RefreshCw } from "lucide-react";
+import { Play, Square, Terminal, GripVertical, Send, Pencil, Eraser, Highlighter, RotateCcw, RotateCw, Trash2, Eye, EyeOff, RefreshCw, Wand2 } from "lucide-react";
 import Anser from "anser";
 
 // CodeMirror
 import CodeMirror from "@uiw/react-codemirror";
-import { python } from "@codemirror/lang-python";
-import { oneDark } from "@codemirror/theme-one-dark";
 import { StateField, StateEffect } from "@codemirror/state";
 import { Decoration, EditorView } from "@codemirror/view";
+import { pyTogetherEditorTheme } from "../editor/editorTheme";
 
 // API
 import api from "../../axiosConfig";
 
-// Hooks
+// Hooks & Components
 import { usePyRunner } from "../hooks/usePyRunner";
 import { useLocalCanvas } from "../hooks/useLocalCanvas";
+import { usePythonEditor } from "../hooks/usePythonEditor";
+import DisplayPane from "../components/DisplayPane";
 
 // Error line decoration
 const errorLineDeco = Decoration.line({ class: "cm-error-line" });
@@ -59,6 +60,12 @@ export default function EmbedPlayground() {
     // Hooks
     const runner = usePyRunner();
     const canvas = useLocalCanvas();
+    const pyEditor = usePythonEditor(editorViewRef);
+
+    const editorExtensions = useMemo(
+        () => [...pyEditor.baseExtensions, errorLineField],
+        [pyEditor.baseExtensions]
+    );
 
     useEffect(() => {
         const style = document.createElement('style');
@@ -89,6 +96,7 @@ export default function EmbedPlayground() {
                     const snippetCode = res.data.code || "# No content in this project";
                     originalCodeRef.current = snippetCode;
                     setCode(snippetCode);
+                    pyEditor.applyDetectedIndent(snippetCode);
                     setProjectName(res.data.name || "Snippet");
                     setEditorKey(k => k + 1);
                 } catch (err) {
@@ -235,9 +243,10 @@ export default function EmbedPlayground() {
                             <button
                                 onClick={() => {
                                     setCode(originalCodeRef.current);
+                                    pyEditor.applyDetectedIndent(originalCodeRef.current);
                                     setEditorKey(k => k + 1);
                                     runner.clearConsole();
-                                    runner.setPlotSrc(null);
+                                    runner.clearDisplay();
                                     runner.setErrorLine(null);
                                 }}
                                 className={`p-1.5 rounded-lg transition-colors ${'bg-gray-700 hover:bg-gray-600 text-gray-300'}`}
@@ -272,9 +281,42 @@ export default function EmbedPlayground() {
 
                 {/* EDITOR AREA */}
                 <div className={`flex flex-col relative min-w-0 ${isMobile ? 'flex-1 min-h-0 border-b' : 'flex-1 border-r'} ${'border-gray-700'}`}>
-                    <div className={`px-3 md:px-4 py-2 border-b flex items-center justify-between z-20 flex-shrink-0 ${'bg-gray-800 border-gray-700'}`}>
-                        <h2 className={`text-xs md:text-sm font-medium ${'text-gray-300'}`}>main.py</h2>
-                        <span className={`text-sm font-medium truncate max-w-[200px] ${'text-gray-400'}`}>{projectName}</span>
+                    <div className={`px-3 md:px-4 py-2 border-b flex items-center justify-between gap-2 z-20 flex-shrink-0 ${'bg-gray-800 border-gray-700'}`}>
+                        <div className="flex items-center gap-2 min-w-0">
+                            <h2 className={`text-xs md:text-sm font-medium ${'text-gray-300'}`}>main.py</h2>
+                            <span className={`text-xs md:text-sm font-medium truncate max-w-[160px] ${'text-gray-400'}`}>{projectName}</span>
+                        </div>
+                        <div className="flex items-center gap-2 flex-shrink-0">
+                            {pyEditor.formatNotice && (
+                                <span
+                                    className={`text-xs px-2 py-0.5 rounded ${
+                                        pyEditor.formatNotice.type === 'error'
+                                            ? 'bg-red-500/15 text-red-300 border border-red-500/30'
+                                            : 'bg-gray-700 text-gray-300'
+                                    }`}
+                                >
+                                    {pyEditor.formatNotice.message}
+                                </span>
+                            )}
+                            <button
+                                type="button"
+                                onClick={pyEditor.toggleIndentSize}
+                                className="px-2 py-1 text-xs font-mono rounded bg-gray-700/80 hover:bg-gray-600 text-gray-300 transition-colors cursor-pointer"
+                                title="Toggle indentation (2 or 4 spaces)"
+                            >
+                                Spaces: {pyEditor.indentSize}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={pyEditor.formatCurrentCode}
+                                disabled={pyEditor.isFormatting}
+                                className="flex items-center gap-1 px-2 py-1 text-xs rounded bg-gray-700/80 hover:bg-gray-600 disabled:opacity-50 text-gray-200 transition-colors cursor-pointer"
+                                title="Format Python code"
+                            >
+                                <Wand2 className="h-3 w-3" />
+                                <span className="hidden sm:inline">{pyEditor.isFormatting ? 'Formatting...' : 'Format'}</span>
+                            </button>
+                        </div>
                     </div>
 
                     <div className="flex-1 overflow-auto scrollbar-hide relative min-h-0" ref={canvas.containerRef}>
@@ -304,13 +346,16 @@ export default function EmbedPlayground() {
                             value={code}
                             height="100%"
                             className="h-full text-sm"
-                            theme={oneDark}
-                            extensions={[python(), errorLineField]}
+                            theme={pyTogetherEditorTheme}
+                            extensions={editorExtensions}
                             onChange={(value) => {
                                 setCode(value);
                                 if (runner.errorLine) runner.setErrorLine(null);
                             }}
-                            onCreateEditor={(view) => { editorViewRef.current = view; }}
+                            onCreateEditor={(view) => {
+                                editorViewRef.current = view;
+                                pyEditor.syncEditorIndentOnCreate(view);
+                            }}
                             basicSetup={{
                                 lineNumbers: true, foldGutter: true, dropCursor: false, allowMultipleSelections: false, indentOnInput: true, bracketMatching: true, closeBrackets: true, autocompletion: true, highlightSelectionMatches: true, searchKeymap: true,
                             }}
@@ -334,20 +379,16 @@ export default function EmbedPlayground() {
                                 {runner.waitingForInput && <span className="text-xs text-blue-400 animate-pulse">Waiting...</span>}
                             </div>
                             <div className="flex items-center">
-                                <button onClick={() => { runner.clearConsole(); runner.setPlotSrc(null); }} className="p-1 hover:bg-gray-700 rounded text-gray-400 hover:text-red-400" title="Clear Console">
+                                <button onClick={() => { runner.clearConsole(); runner.clearDisplay(); }} className="p-1 hover:bg-gray-700 rounded text-gray-400 hover:text-red-400" title="Clear Console">
                                     <Trash2 className="h-4 w-4" />
                                 </button>
                             </div>
                         </div>
 
                         <div ref={consoleScrollRef} className={`flex-1 p-3 md:p-4 overflow-y-auto font-mono text-xs md:text-sm space-y-1 scrollbar-hide min-h-0 ${'bg-gray-900'}`} style={{ scrollbarWidth: 'none' }}>
-                            {runner.plotSrc && (
-                                <div className="mb-3">
-                                    <img
-                                        src={runner.plotSrc}
-                                        alt="Plot"
-                                        style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', background: 'white' }}
-                                    />
+                            {runner.displayMode && (
+                                <div className="mb-3 h-72 min-h-[180px] max-h-[75vh] resize-y overflow-hidden flex items-center justify-center">
+                                    <DisplayPane runner={runner} />
                                 </div>
                             )}
 

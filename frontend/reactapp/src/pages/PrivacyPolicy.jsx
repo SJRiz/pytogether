@@ -76,9 +76,9 @@ const PrivacyPolicy = () => {
           </section>
 
           <section>
-            <h2 className="text-xl font-semibold text-white mb-3">6. Cookies and Local Storage</h2>
+            <h2 className="text-xl font-semibold text-white mb-3">6. Cookies, Local Storage & Analytics</h2>
             <p>
-              We use HTTP cookies and browser Local Storage to maintain your logged-in session. You can control cookies through your browser settings, but disabling them may prevent you from logging in.
+              We use HTTP cookies and browser Local Storage to maintain your logged-in session and preserve local editor preferences (such as offline playground code). You can control cookies through your browser settings, though disabling essential cookies may prevent you from logging in. We also use privacy-friendly, cookieless analytics (Umami) to understand aggregate usage without tracking you across sites.
             </p>
           </section>
 

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { jwtDecode } from "jwt-decode";
 import { saveAs } from 'file-saver';
@@ -9,10 +9,9 @@ import Anser from "anser";
 
 // CodeMirror
 import CodeMirror from "@uiw/react-codemirror";
-import { python } from "@codemirror/lang-python";
-import { oneDark } from "@codemirror/theme-one-dark";
 import { StateField, StateEffect, Transaction, EditorState } from "@codemirror/state";
 import { Decoration, EditorView } from "@codemirror/view";
+import { pyTogetherEditorTheme } from "../editor/editorTheme";
 
 // Y.js
 import * as Y from 'yjs';
@@ -21,14 +20,42 @@ import { Awareness, encodeAwarenessUpdate, applyAwarenessUpdate } from 'y-protoc
 import { throttle } from "lodash";
 
 // API
+import axios from "axios";
 import api from "../../axiosConfig";
 
 // Hooks & Components
 import CodeLayout from "../components/CodeLayout";
+import DisplayPane from "../components/DisplayPane";
+import { getDisplayTitle } from "../utils/displayHelpers";
 import { ShareModal } from "../components/Modals/ShareModal";
 import { usePyRunner } from "../hooks/usePyRunner";
 import { useVoiceChat } from "../hooks/useVoiceChat";
 import { useSharedCanvas } from "../hooks/useSharedCanvas";
+import { usePythonEditor } from "../hooks/usePythonEditor";
+import {
+  loadPersistedYDoc,
+  savePersistedYDoc,
+  clearPersistedYDoc,
+  saveEmergencyLocalBackup,
+  clearEmergencyLocalBackup,
+} from "../utils/ydocStorage";
+import {
+  uint8ToBase64,
+  base64ToUint8,
+  isEmptyYjsUpdate,
+  mergePendingUpdates,
+  isJwtExpiringSoon,
+  applyTextReplacement,
+  reconcileServerSync,
+} from "../utils/yjsHelpers";
+
+const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 16000, 30000];
+const MAX_RECONNECT_ATTEMPTS = 12;
+const MAX_PENDING_QUEUE = 200;
+const PING_INTERVAL_MS = 5000;
+const PONG_TIMEOUT_MS = 15000;
+const MAX_DOC_BYTES = 70 * 1024;
+const WARN_DOC_BYTES = 60 * 1024;
 
 // ERROR LINE DECORATION SETUP
 const errorLineDeco = Decoration.line({ class: "cm-error-line" });
@@ -69,7 +96,12 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
   const [showShareModal, setShowShareModal] = useState(false);
   const [editorCrashed, setEditorCrashed] = useState(false);
   const [showSizeWarning, setShowSizeWarning] = useState(false);
+  const [sizeLimitExceeded, setSizeLimitExceeded] = useState(false);
   const [isSynced, setIsSynced] = useState(false);
+  const [connectionStatus, setConnectionStatus] = useState('connecting');
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const [unsentCount, setUnsentCount] = useState(0);
+  const [docRevision, setDocRevision] = useState(0);
   const [pendingDeletion, setPendingDeletion] = useState(null);
   const [showTimestamps, setShowTimestamps] = useState(() => localStorage.getItem('consoleShowTimestamps') !== 'false');
 
@@ -77,7 +109,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     localStorage.setItem('consoleShowTimestamps', String(showTimestamps));
   }, [showTimestamps]);
 
-  const deletionWarningFilter = EditorState.transactionFilter.of(tr => {
+  const deletionWarningFilter = useMemo(() => EditorState.transactionFilter.of(tr => {
     const userEvent = tr.annotation(Transaction.userEvent);
     if (userEvent === "confirmed_large_deletion") return tr;
 
@@ -100,7 +132,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       return [];
     }
     return tr;
-  });
+  }), []);
 
   // Refs
   const ydocRef = useRef(null);
@@ -111,6 +143,25 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
 
   const editorViewRef = useRef(null);
   const lastPingRef = useRef(null);
+  const unansweredPingSinceRef = useRef(null);
+  const reconnectTimerRef = useRef(null);
+  const reconnectAttemptRef = useRef(0);
+  const connectRef = useRef(null);
+  const connectSeqRef = useRef(0);
+  const isUnmountingRef = useRef(false);
+  const isSyncedRef = useRef(false);
+  const docEpochRef = useRef(null);
+  const hasUnsyncedEditsRef = useRef(false);
+  const pendingUpdatesRef = useRef([]);
+  const unackedUpdatesRef = useRef(new Map());
+  const nextUpdateIdRef = useRef(1);
+  const flushTimerRef = useRef(null);
+  const idbSaveTimerRef = useRef(null);
+  const docCleanupRef = useRef(null);
+  const authRetryUsedRef = useRef(false);
+  const sizeLimitBlockedRef = useRef(false);
+  const voiceRef = useRef(null);
+  const runnerRef = useRef(null);
 
   // User ID
   const token = sessionStorage.getItem("access_token");
@@ -122,9 +173,9 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
   // Look for the token in the URL first. Fallback to state just in case.
   const shareToken = searchParams.get("shareToken") || location.state?.shareToken;
 
-  // Save session for "Welcome back"
+  // Save session for "Welcome back" only after confirming project synced
   useEffect(() => {
-    if (groupId && projectId) {
+    if (isSynced && groupId && projectId) {
       const projectData = {
         groupId,
         projectId,
@@ -134,21 +185,65 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
 
       localStorage.setItem('previousProjectData', JSON.stringify(projectData));
     }
-  }, [groupId, projectId, projectName, shareToken]);
+  }, [isSynced, groupId, projectId, projectName, shareToken]);
 
   useEffect(() => {
     if (!location.state?.projectName && groupId && projectId) {
-      api.get(`/groups/${groupId}/projects/${projectId}/`)
-        .then(response => {
+      const baseURL = import.meta.env.VITE_API_BASE_URL || '';
+      const fetchName = async () => {
+        const getWithToken = (t) => axios.get(`${baseURL}/groups/${groupId}/projects/${projectId}/`, {
+          headers: t ? { Authorization: `Bearer ${t}` } : {},
+          withCredentials: true,
+        });
+        try {
+          let response;
+          try {
+            response = await getWithToken(sessionStorage.getItem("access_token"));
+          } catch (err) {
+            if (err?.response?.status === 401) {
+              const refreshRes = await axios.post(`${baseURL}/api/auth/token/refresh/`, {}, { withCredentials: true });
+              if (refreshRes.data?.access) {
+                sessionStorage.setItem("access_token", refreshRes.data.access);
+                api.defaults.headers.common['Authorization'] = `Bearer ${refreshRes.data.access}`;
+                response = await getWithToken(refreshRes.data.access);
+              } else {
+                throw err;
+              }
+            } else {
+              throw err;
+            }
+          }
           // Update both the display name and the edit-input name
           setProjectName(response.data.project_name || "Untitled Project");
           setTempName(response.data.project_name || "Untitled Project");
-        })
-        .catch(err => {
+        } catch (err) {
           console.error("Failed to fetch project details", err);
-          setProjectName("Unknown Project");
-          setTempName("Unknown Project");
-        });
+          let fallbackName = "Unknown Project";
+          const status = err?.response?.status;
+          if (status === 404 || status === 403) {
+            try {
+              const stored = JSON.parse(localStorage.getItem('previousProjectData') || 'null');
+              if (stored && String(stored.projectId) === String(projectId)) {
+                localStorage.removeItem('previousProjectData');
+              }
+            } catch (storageErr) {
+              console.error("Failed to clear stale previousProjectData", storageErr);
+            }
+          } else {
+            try {
+              const cached = JSON.parse(localStorage.getItem('previousProjectData') || 'null');
+              if (cached && String(cached.projectId) === String(projectId) && cached.projectName) {
+                fallbackName = cached.projectName;
+              }
+            } catch {
+              // ignore storage parse error
+            }
+          }
+          setProjectName(fallbackName);
+          setTempName(fallbackName);
+        }
+      };
+      fetchName();
     }
   }, [groupId, projectId, location.state]);
 
@@ -163,7 +258,30 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
   // CUSTOM HOOKS
   const runner = usePyRunner();
   const voice = useVoiceChat(wsRef, myUserId);
-  const canvas = useSharedCanvas(ydocRef, isConnected, isSynced);
+  const canvas = useSharedCanvas(ydocRef, isConnected, isSynced, docRevision);
+  const pyEditor = usePythonEditor(editorViewRef);
+
+  runnerRef.current = runner;
+  voiceRef.current = voice;
+
+  useEffect(() => {
+    if (isSynced && ytextRef.current) {
+      pyEditor.applyDetectedIndent(ytextRef.current.toString());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isSynced, docRevision]);
+
+  const editorExtensions = useMemo(() => {
+    if (!isSynced || !ytextRef.current || !awarenessRef.current) {
+      return [];
+    }
+    return [
+      ...pyEditor.baseExtensions,
+      yCollab(ytextRef.current, awarenessRef.current, { undoManager: codeUndoManagerRef.current }),
+      errorLineField,
+      deletionWarningFilter,
+    ];
+  }, [isSynced, docRevision, pyEditor.baseExtensions, deletionWarningFilter]);
 
   // Global error boundary for CodeMirror crashes
   useEffect(() => {
@@ -201,30 +319,31 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
 
   // Active monitoring - check if yCollab plugin is responding
   useEffect(() => {
-    if (!isConnected || !editorViewRef.current || !ytextRef.current || !awarenessRef.current) return;
+    if (!isSynced || !editorViewRef.current || !ytextRef.current || !awarenessRef.current) return;
 
     let lastYtextLength = ytextRef.current.length;
     let lastCheckFailed = false;
-    let emptyCheckCount = 0;
+    let stuckLoadingCount = 0;
 
     const healthCheck = setInterval(() => {
       if (!editorViewRef.current || !ytextRef.current || editorCrashed) return;
 
       try {
         const currentLength = ytextRef.current.length;
-
         const editorText = editorViewRef.current.state.doc.toString();
         const ytextContent = ytextRef.current.toString();
 
-        // If editor is stuck showing empty/loading message
-        if (editorText.includes('# Loading code...') || editorText === '' || currentLength === 0) {
-          emptyCheckCount++;
-          if (emptyCheckCount > 5) {
-            console.error("Editor stuck in loading state - likely crashed");
+        // Detect stuck placeholder or blank editor when Y.Text actually has content
+        const isLoadingPlaceholder = editorText.includes('# Loading code...') && !ytextContent.includes('# Loading code...');
+        const isBlankOutOfSync = editorText === '' && currentLength > 0;
+        if (isLoadingPlaceholder || isBlankOutOfSync) {
+          stuckLoadingCount++;
+          if (stuckLoadingCount > 5) {
+            console.error("Editor stuck or out of sync with Y.Text - likely crashed");
             setEditorCrashed(true);
           }
         } else {
-          emptyCheckCount = 0; // Reset if we see real content
+          stuckLoadingCount = 0;
         }
 
         if (editorText !== ytextContent && currentLength === lastYtextLength && currentLength > 0) {
@@ -246,12 +365,23 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         console.error("Health check detected editor crash:", e);
         setEditorCrashed(true);
       }
-    }, 2000); // Check every 2 seconds
+    }, 2000);
 
     return () => clearInterval(healthCheck);
-  }, [isConnected, editorCrashed]);
+  }, [isSynced, docRevision, editorCrashed]);
 
-  // WEBSOCKET & YJS SETUP
+  const handleManualReconnect = () => {
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    reconnectAttemptRef.current = 0;
+    setReconnectAttempt(0);
+    setConnectionStatus('reconnecting');
+    connectRef.current?.();
+  };
+
+  // WEBSOCKET & YJS LIFECYCLE (Y.Doc outlives transient socket disconnects & persists to IndexedDB)
   useEffect(() => {
     if (!groupId || !projectId) {
       console.error('Missing groupId or projectId');
@@ -260,246 +390,824 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       return;
     }
 
-    // Initialize Y.js entities freshly
-    const ydoc = new Y.Doc();
-    const ytext = ydoc.getText('codetext');
+    isUnmountingRef.current = false;
+    isSyncedRef.current = false;
+    setIsSynced(false);
+    setIsConnected(false);
+    setConnectionStatus('connecting');
+    setReconnectAttempt(0);
+    reconnectAttemptRef.current = 0;
+    docEpochRef.current = null;
+    hasUnsyncedEditsRef.current = false;
+    pendingUpdatesRef.current = [];
+    unackedUpdatesRef.current = new Map();
+    setUnsentCount(0);
+    setSizeLimitExceeded(false);
+    sizeLimitBlockedRef.current = false;
+    authRetryUsedRef.current = false;
 
-    const codeUndoManager = new Y.UndoManager(ytext, {
-      trackedOrigins: new Set([null]), // y-codemirror transactions often have null origin locally
-      captureTimeout: 150
-    });
-
-    const awareness = new Awareness(ydoc);
-
-    // Assign to refs for other components/hooks
-    ydocRef.current = ydoc;
-    ytextRef.current = ytext;
-    codeUndoManagerRef.current = codeUndoManager;
-    awarenessRef.current = awareness;
-
-    const isDev = import.meta.env.DEV;
-
-    const isOfficialProd = window.location.hostname === 'pytogether.org' || window.location.hostname === 'www.pytogether.org';
-
-    let wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    let wsHost = window.location.host;
-
-    if (isDev) {
-      wsProtocol = 'ws:';
-      wsHost = 'localhost:8000';
-    }
-    else if (isOfficialProd) {
-      wsProtocol = 'wss:';
-      wsHost = 'api.pytogether.org';
-    }
-
-    let tokenParam = token ? `?token=${token}` : "?";
-    if (shareToken) {
-      tokenParam += `&share_token=${shareToken}`;
-    }
-
-    const wsUrl = `${wsProtocol}//${wsHost}/ws/groups/${groupId}/projects/${projectId}/code/${tokenParam}`;
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
-
-    console.log("ydoc initialized:", ytext.toString());
-
-    // WebSocket Handlers
-    ws.onopen = () => {
-      console.log('WebSocket connected');
-      setIsConnected(true);
-      //ws.send(JSON.stringify({ type: 'request_sync' }));
-    };
-
-    let isDocInitialized = false;
-
-    ws.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-        switch (data.type) {
-          case 'update':
-            if (!isDocInitialized) break;
-            try {
-              const update = Uint8Array.from(atob(data.update_b64), c => c.charCodeAt(0));
-              Y.applyUpdate(ydoc, update, 'server');
-
-              // After each update, verify editor is still synced
-              setTimeout(() => {
-                if (editorViewRef.current && ytextRef.current) {
-                  const ytextContent = ytextRef.current.toString();
-                  const editorContent = editorViewRef.current.state.doc.toString();
-
-                  if (ytextContent.length > 0 && editorContent === '') {
-                    console.error("Editor crashed: Y.js updated but editor is empty");
-                    setEditorCrashed(true);
-                  } else if (ytextContent.length > editorContent.length + 50) {
-                    console.error("Editor crashed: Y.js has significantly more content");
-                    setEditorCrashed(true);
-                  }
-                }
-              }, 1000);
-            } catch (e) { console.error("Failed to apply Yjs update", e); }
-            break;
-
-          case 'sync':
-            const stateBytes = Uint8Array.from(atob(data.ydoc_b64), c => c.charCodeAt(0));
-            Y.applyUpdate(ydoc, stateBytes, 'server');
-            isDocInitialized = true;
-            setIsSynced(true);
-            break;
-
-          case 'awareness':
-            setTimeout(() => {
-              if (!isDocInitialized || !ytext.toString()) return;
-              try {
-                if (ytextRef.current.length > 10) {
-                  const awarenessUpdate = Uint8Array.from(atob(data.update_b64), c => c.charCodeAt(0));
-                  applyAwarenessUpdate(awarenessRef.current, awarenessUpdate);
-                } else {
-                  console.warn("Skipping awareness update: document empty");
-                }
-              } catch (e) {
-                console.error("Failed to apply awareness update", e);
-              }
-            }, 400);
-            break;
-
-          case 'remove_awareness':
-            const uid = data.user_id;
-            const clientsToRemove = [];
-            awareness.getStates().forEach((state, clientID) => {
-              if (state.user && state.user.id === uid) clientsToRemove.push(clientID);
-            });
-            if (clientsToRemove.length > 0) {
-              awareness.states = new Map([...awareness.getStates()].filter(([id]) => !clientsToRemove.includes(id)));
-              awareness.emit('change', [{ added: [], updated: [], removed: clientsToRemove }, 'remote']);
-            }
-            break;
-
-          case 'connection':
-            if (data.users) {
-              const me = data.users.find(u => u.id === myUserId);
-              if (me) awareness.setLocalStateField("user", {
-                id: me.id,
-                name: me.email ? me.email.split('@')[0] : 'Guest',
-                color: me.color,
-                colorLight: me.colorLight
-              });
-              setConnectedUsers(data.users);
-            }
-            break;
-
-          case 'chat_message':
-            // Convert to string to ensure safe comparison between ints and strings
-            const isMe = String(data.user_id) === String(myUserId);
-            setChatMessages(p => [...p, { ...data, timestamp: new Date(data.timestamp * 1000), isMe }]);
-            break;
-
-          case 'voice_room_update':
-            voice.setParticipants(data.participants || []);
-            break;
-
-          case 'voice_signal':
-            voice.handleVoiceSignal(data.from_user, data.signal_data);
-            break;
-
-          case 'pong':
-            if (lastPingRef.current && data.timestamp === lastPingRef.current) {
-              const newLatency = Date.now() - lastPingRef.current;
-              setLatency(newLatency);
-              console.log(`Network latency: ${newLatency}ms`);
-            }
-            break;
-        }
-      } catch (e) { console.error("WS Error", e); }
-    };
-
-    ws.onerror = (error) => {
-      console.error('WebSocket error:', error);
-      setIsConnected(false);
-      window.dispatchEvent(new Event('backendDown'));
-    };
-
-    ws.onclose = (event) => {
-      console.log('Disconnected. Code:', event.code);
-      awareness.setLocalState(null);
-      if (event.code === 4000) {
-        window.dispatchEvent(new Event('backendDown'));
-      } else if (event.code === 1006) {
-        window.dispatchEvent(new Event('backendDown'));
-      } else if (!isConnected) {
-        navigate("/home");
+    const refreshUnsentCount = () => {
+      const queued = pendingUpdatesRef.current.length + unackedUpdatesRef.current.size;
+      if (queued > 0) {
+        setUnsentCount(queued);
+      } else if (hasUnsyncedEditsRef.current) {
+        setUnsentCount(1);
+      } else {
+        setUnsentCount(0);
       }
-      setIsConnected(false);
-      voice.leaveCall();
     };
 
-    // Outgoing Updates (Client -> Server)
-    // Batch updates over a 200ms window to reduce server lock contention.
-    let pendingUpdates = [];
-    let flushTimer = null;
+    const scheduleIdbSave = (unsyncedFlag, immediate = false) => {
+      if (idbSaveTimerRef.current) {
+        clearTimeout(idbSaveTimerRef.current);
+        idbSaveTimerRef.current = null;
+      }
+      const runSave = () => {
+        const currentDoc = ydocRef.current;
+        if (!currentDoc) return;
+        const encoded = Y.encodeStateAsUpdate(currentDoc);
+        savePersistedYDoc(projectId, {
+          state: encoded,
+          docEpoch: docEpochRef.current,
+          unsynced: unsyncedFlag,
+        });
+      };
+      if (immediate) {
+        runSave();
+      } else {
+        idbSaveTimerRef.current = setTimeout(() => {
+          idbSaveTimerRef.current = null;
+          runSave();
+        }, 250);
+      }
+    };
 
     const flushUpdates = () => {
-      if (pendingUpdates.length === 0 || ws.readyState !== WebSocket.OPEN) return;
-      const merged = pendingUpdates.length === 1
-        ? pendingUpdates[0]
-        : Y.mergeUpdates(pendingUpdates);
-      const updateB64 = btoa(String.fromCharCode.apply(null, merged));
-      ws.send(JSON.stringify({ type: 'update', update_b64: updateB64 }));
-      pendingUpdates = [];
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (sizeLimitBlockedRef.current || pendingUpdatesRef.current.length === 0) return;
+
+      const batch = pendingUpdatesRef.current;
+      const merged = mergePendingUpdates(batch);
+      if (!merged || isEmptyYjsUpdate(merged)) {
+        pendingUpdatesRef.current = [];
+        refreshUnsentCount();
+        return;
+      }
+
+      const updateId = nextUpdateIdRef.current++;
+      pendingUpdatesRef.current = [];
+      unackedUpdatesRef.current.set(updateId, merged);
+      refreshUnsentCount();
+
+      try {
+        ws.send(JSON.stringify({
+          type: 'update',
+          update_b64: uint8ToBase64(merged),
+          update_id: updateId,
+        }));
+      } catch (err) {
+        console.error("Failed to send Yjs update:", err);
+        unackedUpdatesRef.current.delete(updateId);
+        pendingUpdatesRef.current = [merged, ...pendingUpdatesRef.current];
+        refreshUnsentCount();
+      }
     };
 
-    const updateHandler = (update, origin) => {
-      // Don't send updates that came from the server
-      if (origin === 'server') return;
+    const bindYDocInstance = (ydoc, { initialEpoch = null, initialUnsynced = false } = {}) => {
+      const ytext = ydoc.getText('codetext');
+      const codeUndoManager = new Y.UndoManager(ytext, {
+        trackedOrigins: new Set([null]),
+        captureTimeout: 150,
+      });
+      const awareness = new Awareness(ydoc);
 
-      if (origin !== 'remote') runner.errorLine && runner.setErrorLine(null); // Clear error on typing
+      ydocRef.current = ydoc;
+      ytextRef.current = ytext;
+      codeUndoManagerRef.current = codeUndoManager;
+      awarenessRef.current = awareness;
+      docEpochRef.current = initialEpoch;
+      hasUnsyncedEditsRef.current = Boolean(initialUnsynced);
 
-      if (ws.readyState === WebSocket.OPEN) {
-        pendingUpdates.push(update);
-        if (!flushTimer) {
-          flushTimer = setTimeout(() => {
-            flushTimer = null;
-            flushUpdates();
-          }, 200);
+      const updateHandler = (update, origin) => {
+        if (origin === 'server' || origin === 'idb' || origin === 'epoch-replace') return;
+
+        if (origin !== 'remote' && runnerRef.current?.errorLine) {
+          runnerRef.current.setErrorLine(null);
+        }
+
+        // If user edited back under 70 KB, request a state-vector sync so rejected edits aren't missed
+        let recoveredFromSizeLimit = false;
+        if (sizeLimitBlockedRef.current) {
+          const encodedBytes = Y.encodeStateAsUpdate(ydoc).byteLength;
+          if (encodedBytes <= MAX_DOC_BYTES) {
+            sizeLimitBlockedRef.current = false;
+            recoveredFromSizeLimit = true;
+            if (flushTimerRef.current) {
+              clearTimeout(flushTimerRef.current);
+              flushTimerRef.current = null;
+            }
+            const openWs = wsRef.current;
+            if (openWs && openWs.readyState === WebSocket.OPEN && isSyncedRef.current) {
+              setTimeout(() => {
+                if (openWs.readyState === WebSocket.OPEN && ydocRef.current) {
+                  openWs.send(JSON.stringify({
+                    type: 'sync_step1',
+                    sv_b64: uint8ToBase64(Y.encodeStateVector(ydocRef.current)),
+                    doc_epoch: docEpochRef.current,
+                  }));
+                }
+              }, 250);
+            }
+          }
+        }
+
+        pendingUpdatesRef.current.push(update);
+        if (pendingUpdatesRef.current.length > MAX_PENDING_QUEUE) {
+          pendingUpdatesRef.current = [Y.mergeUpdates(pendingUpdatesRef.current)];
+        }
+        hasUnsyncedEditsRef.current = true;
+        refreshUnsentCount();
+        scheduleIdbSave(true);
+
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN && isSyncedRef.current && !sizeLimitBlockedRef.current && !recoveredFromSizeLimit) {
+          if (!flushTimerRef.current) {
+            flushTimerRef.current = setTimeout(() => {
+              flushTimerRef.current = null;
+              flushUpdates();
+            }, 200);
+          }
+        }
+      };
+
+      const awarenessHandler = ({ added, updated, removed }, origin) => {
+        if (origin !== 'local') return;
+        const ws = wsRef.current;
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        const clients = [...added, ...updated, ...removed];
+        if (clients.length === 0) return;
+        const update = encodeAwarenessUpdate(awareness, clients);
+        try {
+          ws.send(JSON.stringify({ type: 'awareness', update_b64: uint8ToBase64(update) }));
+        } catch {
+          // Ignore transient send errors on awareness
+        }
+      };
+      const throttledAwarenessHandler = throttle(awarenessHandler, 200, { leading: true, trailing: true });
+
+      ydoc.on('update', updateHandler);
+      awareness.on('update', throttledAwarenessHandler);
+
+      return () => {
+        ydoc.off('update', updateHandler);
+        awareness.off('update', throttledAwarenessHandler);
+        throttledAwarenessHandler.cancel();
+        if (flushTimerRef.current) {
+          clearTimeout(flushTimerRef.current);
+          flushTimerRef.current = null;
+        }
+        codeUndoManager.destroy();
+        awareness.destroy();
+        ydoc.destroy();
+      };
+    };
+
+    const replaceYDocForNewEpoch = (
+      serverStateBytes,
+      serverSvBytes,
+      newEpoch,
+      preservedOfflineText,
+      preservedOfflineDrawings = null
+    ) => {
+      const prevUserAwareness = awarenessRef.current?.getLocalState()?.user || null;
+      docCleanupRef.current?.();
+      pendingUpdatesRef.current = [];
+      unackedUpdatesRef.current.clear();
+
+      const freshDoc = new Y.Doc();
+      if (serverStateBytes && !isEmptyYjsUpdate(serverStateBytes)) {
+        Y.applyUpdate(freshDoc, serverStateBytes, 'epoch-replace');
+      }
+
+      docCleanupRef.current = bindYDocInstance(freshDoc, {
+        initialEpoch: newEpoch,
+        initialUnsynced: false,
+      });
+
+      if (prevUserAwareness && awarenessRef.current) {
+        awarenessRef.current.setLocalStateField("user", prevUserAwareness);
+      }
+
+      let restored = false;
+      if (preservedOfflineText !== null && preservedOfflineText !== freshDoc.getText('codetext').toString()) {
+        applyTextReplacement(freshDoc, preservedOfflineText, 'epoch-recovery');
+        restored = true;
+      }
+      if (preservedOfflineDrawings && preservedOfflineDrawings.length > 0 && freshDoc.getArray('drawings').length === 0) {
+        freshDoc.transact(() => {
+          freshDoc.getArray('drawings').push(preservedOfflineDrawings);
+        }, 'epoch-recovery');
+        restored = true;
+      }
+      if (!restored) {
+        hasUnsyncedEditsRef.current = false;
+        refreshUnsentCount();
+        scheduleIdbSave(false, true);
+      }
+
+      // If applyTextReplacement ran, send missing diff immediately when socket is open
+      if (serverSvBytes && pendingUpdatesRef.current.length > 0 && wsRef.current?.readyState === WebSocket.OPEN) {
+        flushUpdates();
+      }
+      setDocRevision((r) => r + 1);
+    };
+
+    let pinger = null;
+
+    const scheduleReconnect = () => {
+      if (isUnmountingRef.current) return;
+      if (reconnectTimerRef.current) return;
+
+      if (reconnectAttemptRef.current >= MAX_RECONNECT_ATTEMPTS) {
+        setConnectionStatus('disconnected');
+        voiceRef.current?.leaveCall();
+        return;
+      }
+
+      const delay = RECONNECT_DELAYS_MS[Math.min(reconnectAttemptRef.current, RECONNECT_DELAYS_MS.length - 1)];
+      reconnectAttemptRef.current += 1;
+      setReconnectAttempt(reconnectAttemptRef.current);
+      setConnectionStatus('reconnecting');
+
+      reconnectTimerRef.current = setTimeout(() => {
+        reconnectTimerRef.current = null;
+        connectRef.current?.();
+      }, delay);
+    };
+
+    const buildWsUrl = (activeToken) => {
+      const isDev = import.meta.env.DEV;
+      const isOfficialProd = window.location.hostname === 'pytogether.org' || window.location.hostname === 'www.pytogether.org';
+
+      let wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      let wsHost = window.location.host;
+
+      if (isDev) {
+        wsProtocol = 'ws:';
+        wsHost = 'localhost:8000';
+      } else if (isOfficialProd) {
+        wsProtocol = 'wss:';
+        wsHost = 'api.pytogether.org';
+      }
+
+      let tokenParam = activeToken ? `?token=${activeToken}` : "?";
+      if (shareToken) {
+        tokenParam += `&share_token=${shareToken}`;
+      }
+      return `${wsProtocol}//${wsHost}/ws/groups/${groupId}/projects/${projectId}/code/${tokenParam}`;
+    };
+
+    const refreshAccessTokenQuietly = async () => {
+      try {
+        // Bypass api interceptors so a network blip doesn't trigger the global System Offline screen
+        const baseURL = import.meta.env.VITE_API_BASE_URL || '';
+        const res = await axios.post(`${baseURL}/api/auth/token/refresh/`, {}, { withCredentials: true });
+        if (res.data?.access) {
+          sessionStorage.setItem("access_token", res.data.access);
+          api.defaults.headers.common['Authorization'] = `Bearer ${res.data.access}`;
+          return res.data.access;
+        }
+      } catch (err) {
+        console.warn("Access token refresh failed:", err);
+      }
+      return null;
+    };
+
+    const ensureFreshToken = async () => {
+      const activeToken = sessionStorage.getItem("access_token");
+      if (isJwtExpiringSoon(activeToken, 120)) {
+        const refreshed = await refreshAccessTokenQuietly();
+        if (refreshed) return refreshed;
+      }
+      return activeToken;
+    };
+
+    const handleSocketClosed = async (sock, closeCode = 1006) => {
+      if (!sock || sock !== wsRef.current) return;
+      console.log('Disconnected. Code:', closeCode);
+
+      sock.onopen = null;
+      sock.onmessage = null;
+      sock.onerror = null;
+      sock.onclose = null;
+      wsRef.current = null;
+      if (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING) {
+        try {
+          sock.close();
+        } catch {
+          // Ignore close errors on already-dropping sockets
+        }
+      }
+
+      if (pinger) {
+        clearInterval(pinger);
+        pinger = null;
+      }
+      if (flushTimerRef.current) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+
+      awarenessRef.current?.setLocalState(null);
+      setIsConnected(false);
+
+      // Move unacked updates back to pending so UI reflects unsynced state cleanly
+      if (unackedUpdatesRef.current.size > 0) {
+        const unackedList = Array.from(unackedUpdatesRef.current.values());
+        unackedUpdatesRef.current.clear();
+        pendingUpdatesRef.current = [...unackedList, ...pendingUpdatesRef.current];
+        if (pendingUpdatesRef.current.length > MAX_PENDING_QUEUE) {
+          pendingUpdatesRef.current = [Y.mergeUpdates(pendingUpdatesRef.current)];
+        }
+        refreshUnsentCount();
+      }
+
+      if (isUnmountingRef.current) return;
+
+      // Auth rejections: allow one refresh retry for expired JWT (4001), never for 4003
+      if (closeCode === 4003) {
+        await clearPersistedYDoc(projectId);
+        try {
+          const stored = JSON.parse(localStorage.getItem('previousProjectData') || 'null');
+          if (stored && String(stored.projectId) === String(projectId)) {
+            localStorage.removeItem('previousProjectData');
+          }
+        } catch (storageErr) {
+          console.error("Failed to clear stale previousProjectData", storageErr);
+        }
+        voiceRef.current?.leaveCall();
+        navigate("/home");
+        return;
+      }
+
+      if (closeCode === 4001) {
+        if (!authRetryUsedRef.current) {
+          authRetryUsedRef.current = true;
+          const refreshed = await refreshAccessTokenQuietly();
+          if (refreshed) {
+            scheduleReconnect();
+            return;
+          }
+        }
+        voiceRef.current?.leaveCall();
+        navigate("/home");
+        return;
+      }
+
+      // If the user reloaded offline with unsaved IndexedDB work, unlock editor for local draft
+      if (!isSyncedRef.current && hasUnsyncedEditsRef.current && ytextRef.current) {
+        isSyncedRef.current = true;
+        setIsSynced(true);
+      }
+
+      if (navigator.onLine === false) {
+        if (reconnectTimerRef.current) {
+          clearTimeout(reconnectTimerRef.current);
+          reconnectTimerRef.current = null;
+        }
+        setConnectionStatus('reconnecting');
+        return;
+      }
+
+      scheduleReconnect();
+    };
+
+    const connect = async () => {
+      if (isUnmountingRef.current) return;
+      const myConnectSeq = ++connectSeqRef.current;
+
+      if (wsRef.current) {
+        const prev = wsRef.current;
+        prev.onopen = null;
+        prev.onmessage = null;
+        prev.onerror = null;
+        prev.onclose = null;
+        if (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING) {
+          prev.close();
+        }
+        wsRef.current = null;
+      }
+      if (pinger) {
+        clearInterval(pinger);
+        pinger = null;
+      }
+
+      if (navigator.onLine === false) {
+        setIsConnected(false);
+        setConnectionStatus('reconnecting');
+        if (!isSyncedRef.current && hasUnsyncedEditsRef.current && ytextRef.current) {
+          isSyncedRef.current = true;
+          setIsSynced(true);
+        }
+        return;
+      }
+
+      const activeToken = await ensureFreshToken();
+      if (isUnmountingRef.current || myConnectSeq !== connectSeqRef.current) return;
+
+      const ws = new WebSocket(buildWsUrl(activeToken));
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (isUnmountingRef.current || ws !== wsRef.current) {
+          ws.close();
+          return;
+        }
+        console.log('WebSocket connected');
+        unansweredPingSinceRef.current = null;
+
+        if (voiceRef.current?.inVoiceCall) {
+          try {
+            ws.send(JSON.stringify({ type: 'join_voice' }));
+          } catch {
+            // Ignore transient failure
+          }
+        }
+
+        let lastTickAt = Date.now();
+        pinger = setInterval(() => {
+          if (ws !== wsRef.current || ws.readyState !== WebSocket.OPEN) return;
+          const now = Date.now();
+          const throttled = (now - lastTickAt) > PING_INTERVAL_MS * 2.5;
+          lastTickAt = now;
+
+          // If Chrome throttled this background tab, send a fresh probe instead of dropping a healthy socket
+          if (throttled) {
+            unansweredPingSinceRef.current = null;
+          } else if (
+            unansweredPingSinceRef.current !== null &&
+            now - unansweredPingSinceRef.current > PONG_TIMEOUT_MS
+          ) {
+            console.warn('WebSocket pong timeout — dropping half-open socket to reconnect');
+            handleSocketClosed(ws, 1006);
+            return;
+          }
+
+          lastPingRef.current = now;
+          if (unansweredPingSinceRef.current === null) {
+            unansweredPingSinceRef.current = now;
+          }
+          try {
+            ws.send(JSON.stringify({ type: 'ping', timestamp: lastPingRef.current }));
+          } catch {
+            ws.close();
+          }
+        }, PING_INTERVAL_MS);
+      };
+
+      ws.onmessage = (event) => {
+        if (ws !== wsRef.current) return;
+        unansweredPingSinceRef.current = null;
+        try {
+          const data = JSON.parse(event.data);
+          switch (data.type) {
+            case 'update':
+              if (!isSyncedRef.current || !ydocRef.current) break;
+              try {
+                const update = base64ToUint8(data.update_b64);
+                Y.applyUpdate(ydocRef.current, update, 'server');
+
+                setTimeout(() => {
+                  if (editorViewRef.current && ytextRef.current) {
+                    const ytextContent = ytextRef.current.toString();
+                    const editorContent = editorViewRef.current.state.doc.toString();
+
+                    if (ytextContent.length > 0 && editorContent === '') {
+                      console.error("Editor crashed: Y.js updated but editor is empty");
+                      setEditorCrashed(true);
+                    } else if (ytextContent.length > editorContent.length + 50) {
+                      console.error("Editor crashed: Y.js has significantly more content");
+                      setEditorCrashed(true);
+                    }
+                  }
+                }, 1000);
+              } catch (e) {
+                console.error("Failed to apply Yjs update", e);
+              }
+              break;
+
+            case 'sync':
+            case 'sync_step2': {
+              authRetryUsedRef.current = false;
+              reconnectAttemptRef.current = 0;
+              setReconnectAttempt(0);
+              setIsConnected(true);
+              setConnectionStatus('connected');
+              const ydoc = ydocRef.current;
+              if (!ydoc) break;
+
+              const serverPayloadBytes = base64ToUint8(data.ydoc_b64 || data.update_b64);
+              const serverSvBytes = data.sv_b64 ? base64ToUint8(data.sv_b64) : null;
+              const res = reconcileServerSync({
+                ydoc,
+                currentEpoch: docEpochRef.current,
+                serverPayloadBytes,
+                serverSvBytes,
+                serverEpoch: data.doc_epoch || null,
+                hasUnsyncedEdits: hasUnsyncedEditsRef.current,
+                epochMismatchFlag: Boolean(data.epoch_mismatch),
+              });
+
+              if (res.action === 'replace_epoch') {
+                replaceYDocForNewEpoch(
+                  serverPayloadBytes,
+                  serverSvBytes,
+                  res.docEpoch,
+                  res.preservedOfflineText,
+                  res.preservedOfflineDrawings
+                );
+                isSyncedRef.current = true;
+                setIsSynced(true);
+                break;
+              }
+
+              docEpochRef.current = res.docEpoch;
+              isSyncedRef.current = true;
+              setIsSynced(true);
+
+              if (res.missingForServer && !sizeLimitBlockedRef.current) {
+                // Re-send everything the server is missing (offline edits, pre-reload IDB edits, or half-open losses)
+                pendingUpdatesRef.current = [];
+                unackedUpdatesRef.current.clear();
+                const updateId = nextUpdateIdRef.current++;
+                unackedUpdatesRef.current.set(updateId, res.missingForServer);
+                hasUnsyncedEditsRef.current = true;
+                refreshUnsentCount();
+                scheduleIdbSave(true);
+                try {
+                  ws.send(JSON.stringify({
+                    type: 'update',
+                    update_b64: uint8ToBase64(res.missingForServer),
+                    update_id: updateId,
+                  }));
+                } catch {
+                  unackedUpdatesRef.current.delete(updateId);
+                  pendingUpdatesRef.current = [res.missingForServer];
+                  refreshUnsentCount();
+                }
+              } else if (!res.missingForServer && (serverSvBytes || pendingUpdatesRef.current.length === 0)) {
+                pendingUpdatesRef.current = [];
+                unackedUpdatesRef.current.clear();
+                hasUnsyncedEditsRef.current = false;
+                setSizeLimitExceeded(false);
+                sizeLimitBlockedRef.current = false;
+                refreshUnsentCount();
+                scheduleIdbSave(false);
+              } else {
+                flushUpdates();
+              }
+              break;
+            }
+
+            case 'ack':
+              if (data.update_id !== undefined) {
+                unackedUpdatesRef.current.delete(data.update_id);
+                if (pendingUpdatesRef.current.length === 0 && unackedUpdatesRef.current.size === 0) {
+                  hasUnsyncedEditsRef.current = false;
+                  setSizeLimitExceeded(false);
+                  sizeLimitBlockedRef.current = false;
+                  scheduleIdbSave(false);
+                }
+                refreshUnsentCount();
+              }
+              break;
+
+            case 'error':
+              if (data.code === 'size_limit') {
+                if (data.update_id !== undefined) {
+                  unackedUpdatesRef.current.delete(data.update_id);
+                }
+                sizeLimitBlockedRef.current = true;
+                setSizeLimitExceeded(true);
+                setShowSizeWarning(true);
+                refreshUnsentCount();
+              } else if (data.code === 'lock_error') {
+                if (data.update_id !== undefined && unackedUpdatesRef.current.has(data.update_id)) {
+                  const retryBytes = unackedUpdatesRef.current.get(data.update_id);
+                  unackedUpdatesRef.current.delete(data.update_id);
+                  pendingUpdatesRef.current.unshift(retryBytes);
+                  refreshUnsentCount();
+                }
+                setTimeout(() => {
+                  if (ws.readyState === WebSocket.OPEN && ydocRef.current) {
+                    const sv = Y.encodeStateVector(ydocRef.current);
+                    ws.send(JSON.stringify({
+                      type: 'sync_step1',
+                      sv_b64: uint8ToBase64(sv),
+                      doc_epoch: docEpochRef.current,
+                    }));
+                  }
+                }, 500);
+              }
+              break;
+
+            case 'awareness':
+              setTimeout(() => {
+                if (!isSyncedRef.current || !awarenessRef.current) return;
+                try {
+                  const awarenessUpdate = base64ToUint8(data.update_b64);
+                  applyAwarenessUpdate(awarenessRef.current, awarenessUpdate, 'remote');
+                } catch (e) {
+                  console.error("Failed to apply awareness update", e);
+                }
+              }, 100);
+              break;
+
+            case 'remove_awareness': {
+              const awareness = awarenessRef.current;
+              if (!awareness) break;
+              const uid = data.user_id;
+              const clientsToRemove = [];
+              awareness.getStates().forEach((state, clientID) => {
+                if (state.user && state.user.id === uid) clientsToRemove.push(clientID);
+              });
+              if (clientsToRemove.length > 0) {
+                awareness.states = new Map([...awareness.getStates()].filter(([id]) => !clientsToRemove.includes(id)));
+                awareness.emit('change', [{ added: [], updated: [], removed: clientsToRemove }, 'remote']);
+              }
+              break;
+            }
+
+            case 'connection':
+              authRetryUsedRef.current = false;
+              if (data.users && awarenessRef.current) {
+                const me = data.users.find(u => String(u.id) === String(myUserId));
+                if (me) {
+                  awarenessRef.current.setLocalStateField("user", {
+                    id: me.id,
+                    name: me.email ? me.email.split('@')[0] : 'Guest',
+                    color: me.color,
+                    colorLight: me.colorLight,
+                  });
+                }
+                setConnectedUsers(data.users);
+              }
+              break;
+
+            case 'chat_message': {
+              const isMe = String(data.user_id) === String(myUserId);
+              setChatMessages(p => [...p, { ...data, timestamp: new Date(data.timestamp * 1000), isMe }]);
+              break;
+            }
+
+            case 'voice_room_update':
+              voiceRef.current?.setParticipants(data.participants || []);
+              break;
+
+            case 'voice_signal':
+              voiceRef.current?.handleVoiceSignal(data.from_user, data.signal_data);
+              break;
+
+            case 'pong':
+              if (lastPingRef.current && data.timestamp === lastPingRef.current) {
+                const newLatency = Date.now() - lastPingRef.current;
+                setLatency(newLatency);
+              }
+              break;
+          }
+        } catch (e) {
+          console.error("WS Error", e);
+        }
+      };
+
+      ws.onerror = (error) => {
+        if (ws !== wsRef.current) return;
+        console.error('WebSocket error:', error);
+        setIsConnected(false);
+      };
+
+      ws.onclose = (event) => {
+        handleSocketClosed(ws, event.code);
+      };
+    };
+
+    connectRef.current = connect;
+
+    // Initialize Y.Doc immediately, hydrate any persisted IndexedDB draft, then connect WebSocket
+    const initialDoc = new Y.Doc();
+    docCleanupRef.current = bindYDocInstance(initialDoc, { initialEpoch: null, initialUnsynced: false });
+
+    const handleVisibilityOrPageHide = (event) => {
+      if (
+        event?.type === 'pagehide' ||
+        event?.type === 'beforeunload' ||
+        document.visibilityState === 'hidden'
+      ) {
+        if (hasUnsyncedEditsRef.current && ydocRef.current) {
+          saveEmergencyLocalBackup(projectId, {
+            state: Y.encodeStateAsUpdate(ydocRef.current),
+            docEpoch: docEpochRef.current,
+          });
+          scheduleIdbSave(true, true);
         }
       }
     };
-    ydoc.on('update', updateHandler);
 
-    // Outgoing Awareness
-    const awarenessHandler = ({ added, updated, removed }) => {
-      const clients = [...added, ...updated, ...removed];
-      const update = encodeAwarenessUpdate(awareness, clients);
-      const updateB64 = btoa(String.fromCharCode.apply(null, update));
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'awareness', update_b64: updateB64 }));
+    const handleOnline = () => {
+      if (!isUnmountingRef.current && wsRef.current?.readyState !== WebSocket.OPEN) {
+        handleManualReconnect();
       }
     };
-    const throttledAwarenessHandler = throttle(awarenessHandler, 200, { leading: true, trailing: true });
-    awareness.on('update', throttledAwarenessHandler);
 
-    // Ping
-    const pinger = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) {
-        lastPingRef.current = Date.now();
-        ws.send(JSON.stringify({ type: 'ping', timestamp: lastPingRef.current }));
+    const handleOffline = () => {
+      if (isUnmountingRef.current) return;
+      if (wsRef.current) {
+        handleSocketClosed(wsRef.current, 1006);
+      } else {
+        if (reconnectTimerRef.current) {
+          clearTimeout(reconnectTimerRef.current);
+          reconnectTimerRef.current = null;
+        }
+        setIsConnected(false);
+        setConnectionStatus('reconnecting');
       }
-    }, 5000);
+    };
 
-    // Cleanup
+    window.addEventListener('pagehide', handleVisibilityOrPageHide);
+    window.addEventListener('beforeunload', handleVisibilityOrPageHide);
+    document.addEventListener('visibilitychange', handleVisibilityOrPageHide);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    (async () => {
+      const persisted = await loadPersistedYDoc(projectId);
+      if (isUnmountingRef.current) return;
+
+      if (persisted && persisted.state && ydocRef.current) {
+        try {
+          Y.applyUpdate(ydocRef.current, persisted.state, 'idb');
+          docEpochRef.current = persisted.docEpoch || null;
+          hasUnsyncedEditsRef.current = Boolean(persisted.unsynced);
+          refreshUnsentCount();
+        } catch (err) {
+          console.warn("Failed to hydrate persisted IndexedDB YDoc:", err);
+        }
+      }
+
+      connect();
+    })();
+
     return () => {
-      ydoc.off('update', updateHandler);
-      awareness.off('update', throttledAwarenessHandler);
-      throttledAwarenessHandler.cancel();
-      // Flush any pending batched updates before closing
-      if (flushTimer) clearTimeout(flushTimer);
+      isUnmountingRef.current = true;
+      window.removeEventListener('pagehide', handleVisibilityOrPageHide);
+      window.removeEventListener('beforeunload', handleVisibilityOrPageHide);
+      document.removeEventListener('visibilitychange', handleVisibilityOrPageHide);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      if (pinger) {
+        clearInterval(pinger);
+        pinger = null;
+      }
+      if (idbSaveTimerRef.current) {
+        clearTimeout(idbSaveTimerRef.current);
+        idbSaveTimerRef.current = null;
+      }
+
+      // Persist any unsaved local work before unmounting
+      if (hasUnsyncedEditsRef.current && ydocRef.current) {
+        const encoded = Y.encodeStateAsUpdate(ydocRef.current);
+        saveEmergencyLocalBackup(projectId, {
+          state: encoded,
+          docEpoch: docEpochRef.current,
+        });
+        savePersistedYDoc(projectId, {
+          state: encoded,
+          docEpoch: docEpochRef.current,
+          unsynced: true,
+        });
+      } else {
+        clearEmergencyLocalBackup(projectId);
+      }
       flushUpdates();
-      ydoc.destroy();
-      ws.close();
-      clearInterval(pinger);
-      codeUndoManager.destroy();
-      awareness.destroy();
+
+      if (wsRef.current) {
+        wsRef.current.onopen = null;
+        wsRef.current.onmessage = null;
+        wsRef.current.onerror = null;
+        wsRef.current.onclose = null;
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+
+      docCleanupRef.current?.();
+      docCleanupRef.current = null;
+      connectRef.current = null;
     };
   }, [groupId, projectId]);
 
@@ -580,37 +1288,38 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     }
   };
 
-  // large code size warning
+  // large code size warning (checks both plain text and encoded CRDT byte size against the 70 KB cap)
   useEffect(() => {
-    if (!ytextRef.current) return;
+    const ydoc = ydocRef.current;
+    const ytext = ytextRef.current;
+    if (!ydoc || !ytext) return;
 
     const checkCodeSize = () => {
-      const content = ytextRef.current.toString();
-      const sizeInBytes = new Blob([content]).size;
-      const sizeInKB = sizeInBytes / 1024;
+      const content = ytext.toString();
+      const textBytes = new Blob([content]).size;
+      const crdtBytes = Y.encodeStateAsUpdate(ydoc).byteLength;
+      const maxBytes = Math.max(textBytes, crdtBytes);
 
-
-      if (sizeInKB >= 60) {
+      if (maxBytes >= WARN_DOC_BYTES) {
         setShowSizeWarning(true);
       } else {
         setShowSizeWarning(false);
       }
-
+      if (maxBytes <= MAX_DOC_BYTES) {
+        setSizeLimitExceeded(false);
+      }
     };
 
-    // Check size whenever code changes
     const observer = () => checkCodeSize();
-    ytextRef.current.observe(observer);
-
-    // Initial check
+    ytext.observe(observer);
+    ydoc.on('update', observer);
     checkCodeSize();
 
     return () => {
-      if (ytextRef.current) {
-        ytextRef.current.unobserve(observer);
-      }
+      ytext.unobserve(observer);
+      ydoc.off('update', observer);
     };
-  }, [isConnected]);
+  }, [isSynced, docRevision]);
 
   // RENDER CONTENT SLOTS
   const headerSlot = isEditingName ? (
@@ -634,86 +1343,112 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     </>
   );
 
+  const connectionBanner = connectionStatus === 'reconnecting' ? (
+    <div className="bg-amber-900/80 border-b border-amber-500/60 px-3 py-1.5 text-xs text-amber-100 flex items-center justify-between gap-2 flex-shrink-0">
+      <span>
+        Offline — reconnecting…{unsentCount > 0 ? ` ${unsentCount} unsaved change${unsentCount === 1 ? '' : 's'}` : ''} (attempt {reconnectAttempt}/{MAX_RECONNECT_ATTEMPTS}). Saved locally in this browser and will sync when the connection returns.
+      </span>
+      <button
+        onClick={handleManualReconnect}
+        className="px-2 py-0.5 rounded bg-amber-700 hover:bg-amber-600 text-white font-medium flex-shrink-0"
+      >
+        Retry now
+      </button>
+    </div>
+  ) : connectionStatus === 'disconnected' ? (
+    <div className="bg-red-900/80 border-b border-red-500/60 px-3 py-1.5 text-xs text-red-100 flex items-center justify-between gap-2 flex-shrink-0">
+      <span>
+        Connection lost{unsentCount > 0 ? ` (${unsentCount} unsaved change${unsentCount === 1 ? '' : 's'} saved locally in this browser)` : ''}. Auto-reconnect stopped.
+      </span>
+      <button
+        onClick={handleManualReconnect}
+        className="px-2.5 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white font-medium flex-shrink-0"
+      >
+        Reconnect now
+      </button>
+    </div>
+  ) : null;
+
   const editorSlot = (
-    <div ref={canvas.containerRef} className="h-full relative">
-      {editorCrashed ? (
-        <div className="flex-1 flex items-center justify-center bg-gray-900 h-full">
-          <div className="flex flex-col items-center space-y-4 p-8 bg-gray-800 rounded-lg max-w-md">
-            <div className="text-red-500 text-6xl">⚠️</div>
-            <div className="text-center">
-              <p className="text-red-400 font-bold text-xl mb-2">Editor Crashed</p>
-              <p className="text-gray-300 mb-4">
-                The code editor encountered a sync error. Please refresh and connect again.
-              </p>
-              <button
-                onClick={() => window.location.reload()}
-                className="px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium transition-colors"
-                title="Refresh Page"
-              >
-                Refresh Page
-              </button>
+    <div className="h-full flex flex-col relative">
+      {connectionBanner}
+      <div ref={canvas.containerRef} className="flex-1 min-h-0 relative">
+        {editorCrashed ? (
+          <div className="flex-1 flex items-center justify-center bg-gray-900 h-full">
+            <div className="flex flex-col items-center space-y-4 p-8 bg-gray-800 rounded-lg max-w-md">
+              <div className="text-red-500 text-6xl">⚠️</div>
+              <div className="text-center">
+                <p className="text-red-400 font-bold text-xl mb-2">Editor Crashed</p>
+                <p className="text-gray-300 mb-4">
+                  The code editor encountered a sync error. Please refresh and connect again.
+                </p>
+                <button
+                  onClick={() => window.location.reload()}
+                  className="px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium transition-colors"
+                  title="Refresh Page"
+                >
+                  Refresh Page
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      ) : isConnected && isSynced && ytextRef.current && awarenessRef.current ? (
-        <>
-          <CodeMirror
-            height="100%"
-            className="h-full text-sm"
-            value={ytextRef.current.toString()}
-            theme={oneDark}
-            extensions={[
-              python(),
-              yCollab(ytextRef.current, awarenessRef.current, { undoManager: codeUndoManagerRef.current }),
-              errorLineField,
-              deletionWarningFilter
-            ]}
-            onChange={(value) => {
-              if (!ytextRef.current && !isConnected) setCode(value);
-            }}
-            onCreateEditor={(view) => {
-              editorViewRef.current = view;
-            }}
-            basicSetup={{
-              lineNumbers: true,
-              foldGutter: true,
-              dropCursor: false,
-              allowMultipleSelections: false,
-              indentOnInput: true,
-              bracketMatching: true,
-              closeBrackets: true,
-              autocompletion: true,
-              highlightSelectionMatches: true,
-              searchKeymap: true,
-            }}
-          />
-          <canvas
-            ref={canvas.canvasRef}
-            className="absolute top-0 left-0 z-10"
-            style={{
-              pointerEvents: canvas.drawingMode !== 'none' ? 'auto' : 'none',
-              cursor: canvas.drawingMode !== 'none' ? 'crosshair' : 'default'
-            }}
-            onMouseDown={canvas.handlers.onMouseDown}
-            onMouseMove={canvas.handlers.onMouseMove}
-            onMouseUp={canvas.handlers.onMouseUp}
-            onMouseLeave={canvas.handlers.onMouseLeave}
-          />
-        </>
-      ) : (
-        <div className="flex-1 flex items-center justify-center bg-gray-900 h-full">
-          <div className="flex flex-col items-center space-y-4">
-            <div className="relative">
-              <div className="w-16 h-16 border-4 border-gray-700 border-t-blue-500 rounded-full animate-spin"></div>
-              <div className="absolute inset-0 flex items-center justify-center"><Wifi className="h-6 w-6 text-blue-500 animate-pulse" /></div>
-            </div>
-            <div className="text-center">
-              <p className="text-gray-300 font-medium">Connecting to '{projectName}'...</p>
-              <p className="text-gray-500 text-sm mt-1">Establishing secure connection</p>
+        ) : isSynced && ytextRef.current && awarenessRef.current ? (
+          <>
+            <CodeMirror
+              key={`${groupId}-${projectId}-${docRevision}`}
+              height="100%"
+              className="h-full text-sm"
+              value={ytextRef.current.toString()}
+              theme={pyTogetherEditorTheme}
+              extensions={editorExtensions}
+              onChange={(value) => {
+                if (!ytextRef.current && !isConnected) setCode(value);
+              }}
+              onCreateEditor={(view) => {
+                editorViewRef.current = view;
+                pyEditor.syncEditorIndentOnCreate(view);
+              }}
+              basicSetup={{
+                lineNumbers: true,
+                foldGutter: true,
+                dropCursor: false,
+                allowMultipleSelections: false,
+                indentOnInput: true,
+                bracketMatching: true,
+                closeBrackets: true,
+                autocompletion: true,
+                highlightSelectionMatches: true,
+                searchKeymap: true,
+              }}
+            />
+            <canvas
+              ref={canvas.canvasRef}
+              className="absolute top-0 left-0 z-10"
+              style={{
+                pointerEvents: canvas.drawingMode !== 'none' ? 'auto' : 'none',
+                cursor: canvas.drawingMode !== 'none' ? 'crosshair' : 'default'
+              }}
+              onMouseDown={canvas.handlers.onMouseDown}
+              onMouseMove={canvas.handlers.onMouseMove}
+              onMouseUp={canvas.handlers.onMouseUp}
+              onMouseLeave={canvas.handlers.onMouseLeave}
+            />
+          </>
+        ) : (
+          <div className="flex-1 flex items-center justify-center bg-gray-900 h-full">
+            <div className="flex flex-col items-center space-y-4">
+              <div className="relative">
+                <div className="w-16 h-16 border-4 border-gray-700 border-t-blue-500 rounded-full animate-spin"></div>
+                <div className="absolute inset-0 flex items-center justify-center"><Wifi className="h-6 w-6 text-blue-500 animate-pulse" /></div>
+              </div>
+              <div className="text-center">
+                <p className="text-gray-300 font-medium">Connecting to '{projectName}'...</p>
+                <p className="text-gray-500 text-sm mt-1">Establishing secure connection</p>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 
@@ -843,9 +1578,13 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
           <path fillRule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
         </svg>
         <div className="flex-1">
-          <p className="text-sm text-yellow-200 font-semibold mb-1">Code Size Warning</p>
+          <p className="text-sm text-yellow-200 font-semibold mb-1">
+            {sizeLimitExceeded ? '70 KB Size Limit Reached' : 'Code Size Warning'}
+          </p>
           <p className="text-xs text-yellow-100">
-            Your code is approaching the 70 KB limit. Changes beyond this point may not be saved properly.
+            {sizeLimitExceeded
+              ? 'Your project exceeded the 70 KB limit. Recent changes were not saved to the server—please trim your code or drawings to resume syncing.'
+              : 'Your project is approaching the 70 KB limit. Changes beyond this point will not be saved.'}
           </p>
         </div>
         <button
@@ -872,18 +1611,28 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         chatContent={chatSlot}
         chatMessageCount={chatMessages.length}
         chatInputContent={chatInputSlot}
-        plotContent={runner.plotSrc ? <img src={runner.plotSrc} alt="Plot" style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', background: 'white' }} /> : null}
-        onClearPlot={() => runner.setPlotSrc(null)}
+        plotContent={runner.displayMode ? <DisplayPane runner={runner} /> : null}
+        displayTitle={getDisplayTitle(runner.displayMode)}
+        onClearPlot={() => {
+          if (runner.isRunning) runner.sendUiEvent({ type: 'quit' });
+          runner.clearDisplay();
+        }}
         inputContent={inputSlot}
         voiceControls={voiceSlot}
         drawingControls={drawingSlot}
 
         onBack={() => {
+          isUnmountingRef.current = true;
+          if (reconnectTimerRef.current) {
+            clearTimeout(reconnectTimerRef.current);
+            reconnectTimerRef.current = null;
+          }
           if (runner.isRunning) { runner.stopCode(); }
-          if (wsRef.current) wsRef.current.close();
+          voiceRef.current?.leaveCall();
           navigate('/home');
         }}
         isConnected={isConnected}
+        connectionText={connectionStatus === 'connected' ? 'Connected' : connectionStatus === 'reconnecting' ? 'Reconnecting...' : 'Offline'}
         connectedUsers={connectedUsers}
 
         isLoading={runner.isLoading}
@@ -891,6 +1640,11 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         onRun={() => runner.runCode(ytextRef.current ? ytextRef.current.toString() : code)}
         onStop={runner.stopCode}
         onDownloadOption={handleDownload}
+        indentSize={pyEditor.indentSize}
+        onToggleIndent={pyEditor.toggleIndentSize}
+        onFormatCode={pyEditor.formatCurrentCode}
+        isFormatting={pyEditor.isFormatting}
+        formatNotice={pyEditor.formatNotice}
       />
 
       <ShareModal

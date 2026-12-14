@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { FolderPlus, Edit2, Trash2, Code2, Folder, ArrowRight, History, Users, X, Search } from "lucide-react";
+import { FolderPlus, Edit2, Trash2, Folder, ArrowRight, History, Users, X, Search, AlertCircle } from "lucide-react";
 import api from "../../axiosConfig";
 import SearchBar from "./SearchBar";
 
@@ -102,6 +102,8 @@ export const ProjectsList = ({
   const [lastSession, setLastSession] = useState(null);
   const [lastGroup, setLastGroup] = useState(null);
   const [searchQuery, setSearchQuery] = useState("");
+  const [isCheckingSession, setIsCheckingSession] = useState(false);
+  const [missingProjectPrompt, setMissingProjectPrompt] = useState(false);
 
   const sortedProjects = [...projects].sort((a, b) => {
     return new Date(b.updated_at) - new Date(a.updated_at);
@@ -132,13 +134,19 @@ export const ProjectsList = ({
     }
   }, []);
 
-  const handleContinueSession = () => {
-    if (lastSession) {
-      const { groupId, projectId, projectName, shareToken } = lastSession;
+  const handleContinueSession = async () => {
+    if (!lastSession || isCheckingSession) return;
+    const { groupId, projectId, projectName, shareToken } = lastSession;
+
+    setIsCheckingSession(true);
+    try {
+      if (shareToken) {
+        await api.post("/api/validate-share-link/", { token: shareToken });
+      } else {
+        await api.get(`/groups/${groupId}/projects/${projectId}/`);
+      }
 
       let path = `/groups/${groupId}/projects/${projectId}`;
-
-      // Append the shareToken as a query param if the user was a guest
       if (shareToken) {
         path += `?shareToken=${shareToken}`;
       }
@@ -146,6 +154,17 @@ export const ProjectsList = ({
       navigate(path, {
         state: { projectName: projectName, shareToken: shareToken }
       });
+    } catch (err) {
+      const status = err.response?.status;
+      if (status === 404 || status === 403 || status === 400) {
+        localStorage.removeItem('previousProjectData');
+        setLastSession(null);
+        setMissingProjectPrompt(true);
+      } else {
+        console.error("Failed to verify previous project", err);
+      }
+    } finally {
+      setIsCheckingSession(false);
     }
   };
 
@@ -215,10 +234,13 @@ export const ProjectsList = ({
 
                     <button
                       onClick={handleContinueSession}
-                      className="w-full group flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-500 text-white py-3.5 rounded-xl font-medium transition-all duration-200 shadow-lg shadow-blue-500/25 hover:shadow-blue-500/40 hover:-translate-y-0.5"
+                      disabled={isCheckingSession}
+                      className="w-full group flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-500 disabled:bg-blue-700/60 disabled:cursor-wait text-white py-3.5 rounded-xl font-medium transition-all duration-200 shadow-lg shadow-blue-500/25 hover:shadow-blue-500/40 hover:-translate-y-0.5"
                     >
-                      <span>Continue Coding</span>
-                      <ArrowRight className="h-4 w-4 group-hover:translate-x-1 transition-transform" />
+                      <span>{isCheckingSession ? "Opening..." : "Continue Coding"}</span>
+                      {!isCheckingSession && (
+                        <ArrowRight className="h-4 w-4 group-hover:translate-x-1 transition-transform" />
+                      )}
                     </button>
                   </div>
                 )}
@@ -271,6 +293,39 @@ export const ProjectsList = ({
           )}
 
         </div>
+
+        {missingProjectPrompt && (
+          <div
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[100] p-4"
+            onClick={() => setMissingProjectPrompt(false)}
+          >
+            <div
+              className="bg-gray-800 border border-gray-700 rounded-xl p-6 w-full max-w-sm animate-scaleIn shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start gap-3 mb-4">
+                <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-400 flex-shrink-0">
+                  <AlertCircle className="h-5 w-5" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <h3 className="text-base font-semibold text-white">This project no longer exists</h3>
+                  <p className="text-sm text-gray-400 mt-1">
+                    It may have been deleted or is no longer accessible. It has been removed from your recent session.
+                  </p>
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setMissingProjectPrompt(false)}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-medium transition-colors"
+                >
+                  OK
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }

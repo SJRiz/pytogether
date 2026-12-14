@@ -1,6 +1,7 @@
 import requests
 import jwt
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
@@ -11,6 +12,8 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from django.utils import timezone
 from django.conf import settings
 from utils.daily_logger import track_user_sync
+from utils.redis_helpers import SYNC_REDIS, user_profile_key
+from usergroups.models import Group
 from .models import Feedback
 from .serializers import FeedbackSerializer
 
@@ -200,6 +203,45 @@ def logout(request):
     
     except Exception as e:
         return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["DELETE"])
+@permission_classes([IsAuthenticated])
+def delete_account(request):
+    """Permanently delete the authenticated user's account.
+
+    Transfers ownership of any shared groups the user owns to another remaining
+    member so shared projects are preserved, and deletes solo groups.
+    """
+    user = request.user
+    user_id = user.id
+
+    with transaction.atomic():
+        owned_groups = Group.objects.select_for_update().filter(owner=user)
+        for group in owned_groups:
+            next_owner = group.group_members.exclude(id=user_id).order_by("id").first()
+            if next_owner is not None:
+                group.owner = next_owner
+                group.save(update_fields=["owner"])
+                group.group_members.remove(user)
+            else:
+                group.delete()
+
+        for group in Group.objects.filter(group_members=user):
+            group.group_members.remove(user)
+            if group.group_members.count() == 0:
+                group.delete()
+
+        user.delete()
+
+    try:
+        SYNC_REDIS.delete(user_profile_key(str(user_id)))
+    except Exception as e:
+        print(f"Non-fatal Redis cleanup error for deleted user {user_id}: {e}")
+
+    response = Response({"detail": "Account deleted successfully"}, status=status.HTTP_200_OK)
+    response.delete_cookie("refresh_token", path="/")
+    return response
 
 # debug endpoint
 @api_view(["GET"])

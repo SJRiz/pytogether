@@ -13,9 +13,11 @@
     "docs:preview": "vitepress preview docs"
   },
   "dependencies": {
+    "@astral-sh/ruff-wasm-web": "^0.17.7",
     "@azure/msal-browser": "^5.23.0",
     "@azure/msal-react": "^5.7.1",
     "@codemirror/lang-python": "^6.2.1",
+    "@codemirror/lint": "^6.9.8",
     "@codemirror/state": "^6.5.2",
     "@codemirror/view": "^6.38.2",
     "@react-oauth/google": "^0.12.2",

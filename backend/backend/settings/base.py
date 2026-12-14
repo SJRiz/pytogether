@@ -228,8 +228,8 @@ PYTEST_TEMPLATE = """# ----------------------------------------------
 # ----------------------------------------------
 
 def solve(n):
-  # TODO: Implement this
-  return 1
+    # TODO: Implement this
+    return 1
 
 
 
@@ -239,26 +239,26 @@ def solve(n):
 # ==========================================
 
 def test_basic():
-  assert solve(1) == 1
+    assert solve(1) == 1
 
 def test_basic2():
-  assert solve(2) == 2
+    assert solve(2) == 2
 
 
-  
+
 
 # ==========================================
 # PYTEST RUNNER (do not modify)
 # ==========================================
 
 if __name__ == "__main__":
-  import pytest, sys, os
-  
-  module_name = os.path.splitext(os.path.basename(__file__))[0]
-  if module_name in sys.modules:
-    del sys.modules[module_name]
+    import pytest, sys, os
 
-  pytest.main(["-s", "-v", "-p", "no:cacheprovider", "--tb=short", "--color=yes", __file__])"""
+    module_name = os.path.splitext(os.path.basename(__file__))[0]
+    if module_name in sys.modules:
+        del sys.modules[module_name]
+
+    pytest.main(["-s", "-v", "-p", "no:cacheprovider", "--tb=short", "--color=yes", __file__])"""
 
 PLT_TEMPLATE = """import matplotlib.pyplot as plt
 import numpy as np
