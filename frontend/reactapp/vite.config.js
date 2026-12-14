@@ -31,7 +31,7 @@ export default defineConfig({
   },
 
   optimizeDeps: {
-    exclude: ['pyodide']
+    exclude: ['pyodide', '@astral-sh/ruff-wasm-web']
   },
 
   worker: {

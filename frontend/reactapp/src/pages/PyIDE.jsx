@@ -1620,6 +1620,9 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         onDownloadOption={handleDownload}
         indentSize={pyEditor.indentSize}
         onToggleIndent={pyEditor.toggleIndentSize}
+        onFormatCode={pyEditor.formatCurrentCode}
+        isFormatting={pyEditor.isFormatting}
+        formatNotice={pyEditor.formatNotice}
       />
 
       <ShareModal

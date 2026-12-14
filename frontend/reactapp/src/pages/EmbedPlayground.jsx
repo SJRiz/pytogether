@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useMemo } from "react";
 import { useParams } from "react-router-dom";
-import { Play, Square, Terminal, GripVertical, Send, Pencil, Eraser, Highlighter, RotateCcw, RotateCw, Trash2, Eye, EyeOff, RefreshCw } from "lucide-react";
+import { Play, Square, Terminal, GripVertical, Send, Pencil, Eraser, Highlighter, RotateCcw, RotateCw, Trash2, Eye, EyeOff, RefreshCw, Wand2 } from "lucide-react";
 import Anser from "anser";
 
 // CodeMirror
@@ -286,14 +286,37 @@ export default function EmbedPlayground() {
                             <h2 className={`text-xs md:text-sm font-medium ${'text-gray-300'}`}>main.py</h2>
                             <span className={`text-xs md:text-sm font-medium truncate max-w-[160px] ${'text-gray-400'}`}>{projectName}</span>
                         </div>
-                        <button
-                            type="button"
-                            onClick={pyEditor.toggleIndentSize}
-                            className="px-2 py-1 text-xs font-mono rounded bg-gray-700/80 hover:bg-gray-600 text-gray-300 transition-colors cursor-pointer flex-shrink-0"
-                            title="Toggle indentation (2 or 4 spaces)"
-                        >
-                            Spaces: {pyEditor.indentSize}
-                        </button>
+                        <div className="flex items-center gap-2 flex-shrink-0">
+                            {pyEditor.formatNotice && (
+                                <span
+                                    className={`text-xs px-2 py-0.5 rounded ${
+                                        pyEditor.formatNotice.type === 'error'
+                                            ? 'bg-red-500/15 text-red-300 border border-red-500/30'
+                                            : 'bg-gray-700 text-gray-300'
+                                    }`}
+                                >
+                                    {pyEditor.formatNotice.message}
+                                </span>
+                            )}
+                            <button
+                                type="button"
+                                onClick={pyEditor.toggleIndentSize}
+                                className="px-2 py-1 text-xs font-mono rounded bg-gray-700/80 hover:bg-gray-600 text-gray-300 transition-colors cursor-pointer"
+                                title="Toggle indentation (2 or 4 spaces)"
+                            >
+                                Spaces: {pyEditor.indentSize}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={pyEditor.formatCurrentCode}
+                                disabled={pyEditor.isFormatting}
+                                className="flex items-center gap-1 px-2 py-1 text-xs rounded bg-gray-700/80 hover:bg-gray-600 disabled:opacity-50 text-gray-200 transition-colors cursor-pointer"
+                                title="Format Python code"
+                            >
+                                <Wand2 className="h-3 w-3" />
+                                <span className="hidden sm:inline">{pyEditor.isFormatting ? 'Formatting...' : 'Format'}</span>
+                            </button>
+                        </div>
                     </div>
 
                     <div className="flex-1 overflow-auto scrollbar-hide relative min-h-0" ref={canvas.containerRef}>

@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { ArrowLeft, GripVertical, Terminal, X, MessageSquare, Eye, Wifi, WifiOff, Play, Download, Trash2, Clock, ArrowDown, Maximize2, Minimize2 } from "lucide-react";
+import { ArrowLeft, GripVertical, Terminal, X, MessageSquare, Eye, Wifi, WifiOff, Play, Download, Trash2, Clock, ArrowDown, Maximize2, Minimize2, Wand2 } from "lucide-react";
 
 export default function CodeLayout({
   // UI Slots
@@ -33,6 +33,9 @@ export default function CodeLayout({
   // Editor toolbar
   indentSize,
   onToggleIndent,
+  onFormatCode,
+  isFormatting = false,
+  formatNotice = null,
 
   // Custom logic
   onClearPlot,
@@ -366,6 +369,17 @@ export default function CodeLayout({
           <div className="bg-gray-800 px-3 md:px-4 py-2 border-b border-gray-700 flex items-center justify-between gap-2 z-20 flex-shrink-0">
             <h2 className="text-xs md:text-sm font-medium text-gray-300">main.py</h2>
             <div className="flex items-center space-x-2">
+              {formatNotice && (
+                <span
+                  className={`text-xs px-2 py-0.5 rounded ${
+                    formatNotice.type === 'error'
+                      ? 'bg-red-500/15 text-red-300 border border-red-500/30'
+                      : 'bg-gray-700 text-gray-300'
+                  }`}
+                >
+                  {formatNotice.message}
+                </span>
+              )}
               {typeof indentSize === 'number' && onToggleIndent && (
                 <button
                   type="button"
@@ -374,6 +388,18 @@ export default function CodeLayout({
                   title="Toggle indentation (2 or 4 spaces)"
                 >
                   Spaces: {indentSize}
+                </button>
+              )}
+              {onFormatCode && (
+                <button
+                  type="button"
+                  onClick={onFormatCode}
+                  disabled={isFormatting}
+                  className="flex items-center gap-1 px-2 py-1 text-xs rounded bg-gray-700/80 hover:bg-gray-600 disabled:opacity-50 text-gray-200 transition-colors cursor-pointer"
+                  title="Format Python code"
+                >
+                  <Wand2 className="h-3 w-3" />
+                  <span className="hidden sm:inline">{isFormatting ? 'Formatting...' : 'Format'}</span>
                 </button>
               )}
               <div className="flex items-center space-x-1.5 pl-1">

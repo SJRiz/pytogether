@@ -373,6 +373,9 @@ export default function OfflinePlayground() {
             onDownloadOption={handleDownload}
             indentSize={pyEditor.indentSize}
             onToggleIndent={pyEditor.toggleIndentSize}
+            onFormatCode={pyEditor.formatCurrentCode}
+            isFormatting={pyEditor.isFormatting}
+            formatNotice={pyEditor.formatNotice}
         />
     );
 }
