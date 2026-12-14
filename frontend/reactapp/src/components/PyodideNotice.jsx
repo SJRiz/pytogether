@@ -64,17 +64,17 @@ export default function PyodideNotice() {
         </button>
 
         <div className="relative">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-500/15 border border-blue-500/30 text-blue-300 text-xs font-semibold mb-3">
-            <Sparkles className="w-3.5 h-3.5" />
-            New in PyTogether
-          </div>
 
           <h2 id="gui-notice-title" className="text-2xl sm:text-3xl font-bold mb-2 text-white">
             Pygame, Tkinter &amp; Turtle Support
           </h2>
 
           <p className="text-gray-300 mb-6 text-sm sm:text-base">
-            We&apos;re introducing interactive GUI and graphics support directly in your browser—just <code className="px-1.5 py-0.5 bg-gray-800 rounded text-blue-300 text-xs">import</code> and run.
+            We&apos;re introducing interactive GUI and graphics support directly in your browser, just <code className="px-1.5 py-0.5 bg-gray-800 rounded text-blue-300 text-xs">import</code> and run.
+          </p>
+
+          <p className="text-gray-300 mb-6 text-sm sm:text-base">
+            We now have support for:
           </p>
 
           <div className="space-y-3 mb-6">
@@ -82,9 +82,6 @@ export default function PyodideNotice() {
               <Gamepad2 className="w-5 h-5 text-green-400 mt-0.5 flex-shrink-0" />
               <div>
                 <div className="font-semibold text-white text-sm mb-0.5">Pygame</div>
-                <div className="text-xs sm:text-sm text-gray-400">
-                  Run 2D games and animations with live canvas rendering, keyboard/mouse input, and sound.
-                </div>
               </div>
             </div>
 
@@ -92,9 +89,6 @@ export default function PyodideNotice() {
               <AppWindow className="w-5 h-5 text-blue-400 mt-0.5 flex-shrink-0" />
               <div>
                 <div className="font-semibold text-white text-sm mb-0.5">Tkinter</div>
-                <div className="text-xs sm:text-sm text-gray-400">
-                  Build interactive desktop-style windows, buttons, dialogs, and resizable apps right in the pane.
-                </div>
               </div>
             </div>
 
@@ -102,9 +96,6 @@ export default function PyodideNotice() {
               <Sparkles className="w-5 h-5 text-amber-400 mt-0.5 flex-shrink-0" />
               <div>
                 <div className="font-semibold text-white text-sm mb-0.5">Turtle</div>
-                <div className="text-xs sm:text-sm text-gray-400">
-                  Create drawings and fractals with crisp SVG output, mouse clicks, timers, and animations.
-                </div>
               </div>
             </div>
           </div>
