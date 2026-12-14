@@ -56,8 +56,6 @@ return val
 DRAINING_KEY = "pytogether:draining"
 
 def update_exceeds_size_cap(new_bytes):
-    # Yjs v1 encodes UTF-8 text literally plus header overhead, so encoded bytes > text bytes.
-    # Avoid calling y_py YDoc.get_text() in Daphne because y-py 0.6.2 leaks the Rust YDoc.
     return len(new_bytes) > settings.MAX_MESSAGE_SIZE
 
 

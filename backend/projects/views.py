@@ -23,8 +23,6 @@ def get_group_or_error(group_id):
 
 def get_project_or_error(project_id):
     try:
-        # Annotate the code timestamp so serializers never fetch the
-        # Code row (content + ydoc_state) to read updated_at.
         return Project.objects.annotate(
             code_updated_at=F("code__updated_at")
         ).get(id=project_id)
@@ -264,8 +262,6 @@ def get_snippet_content(request, token):
         if data.get('type') != 'snippet':
             return Response({"error": "Invalid token type"}, status=400)
 
-        # Fetch only the two values returned; a full Code row would drag
-        # ydoc_state through the pooler on this public endpoint.
         project_name = (
             Project.objects.filter(id=data['pid'])
             .values_list("project_name", flat=True)

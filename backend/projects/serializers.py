@@ -11,8 +11,6 @@ class ProjectDetailSerializer(serializers.ModelSerializer):
         fields = ["id", "project_name", "created_at", "group", "updated_at"]
 
     def get_updated_at(self, obj):
-        # Views annotate code_updated_at so listing projects never fetches
-        # Code rows (content + ydoc_state) just to read a timestamp.
         if hasattr(obj, "code_updated_at"):
             return obj.code_updated_at
         if hasattr(obj, "code") and obj.code is not None:

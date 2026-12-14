@@ -41,7 +41,7 @@ def _write_varstring(buf, text):
     _write_varuint(buf, len(raw))
     buf.extend(raw)
 
-
+# TODO: swap to pycrdt.. i cant believe gemini was able to find this leak AND create a workaround from scratch. crazy times we live in huh
 def encode_initial_ytext_state(text, root_name="codetext", client_id=None):
     """Build a fresh Yjs v1 YText update + state vector without calling y_py.get_text().
 

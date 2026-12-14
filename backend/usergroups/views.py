@@ -60,7 +60,6 @@ def list_groups(request):
         user.last_login = now
         user.save(update_fields=['last_login'])
 
-    # Prefetch owner and lean member fields so listing groups avoids 1+2N user queries
     groups = (
         Group.objects.filter(group_members=user)
         .select_related("owner")
