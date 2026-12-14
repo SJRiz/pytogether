@@ -12,7 +12,7 @@ from .models import Project
 from usergroups.models import Group
 from codes.models import Code
 from .serializers import ProjectDetailSerializer, ProjectCreateSerializer, ProjectUpdateSerializer
-from utils.redis_helpers import active_set_key, SYNC_REDIS
+from utils.redis_helpers import active_set_key, cleanup_project_redis_keys, SYNC_REDIS
 
 # Helper functions
 def get_group_or_error(group_id):
@@ -109,6 +109,8 @@ def edit_project(request, group_id, project_id):
 
     if not group: return Response({"error": "Invalid group"}, status=400)
     if not project: return Response({"error": "Project not found"}, status=404)
+    if project.group_id != group.id:
+        return Response({"error": "Project does not belong to this group"}, status=400)
     if not check_membership_or_error(request.user, group):
         return Response({"error": "Not authorized"}, status=403)
 
@@ -116,7 +118,7 @@ def edit_project(request, group_id, project_id):
     if serializer.is_valid():
         if "project_name" in serializer.validated_data:
             project.project_name = serializer.validated_data["project_name"]
-            project.save()
+            project.save(update_fields=["project_name"])
         return Response(ProjectDetailSerializer(project).data, status=200)
 
     return Response(serializer.errors, status=400)
@@ -125,9 +127,11 @@ def edit_project(request, group_id, project_id):
 @permission_classes([IsAuthenticated])
 def delete_project(request, group_id, project_id):
     group = get_group_or_error(group_id)
-    project = get_project_or_error(project_id)
+    project = Project.objects.filter(id=project_id).only("id", "group_id").first()
 
     if not group or not project: return Response({"error": "Not found"}, status=404)
+    if project.group_id != group.id:
+        return Response({"error": "Project does not belong to this group"}, status=400)
     if not check_membership_or_error(request.user, group):
         return Response({"error": "Not authorized"}, status=403)
 
@@ -138,9 +142,13 @@ def delete_project(request, group_id, project_id):
             "error": f"Cannot delete project while {active_users} user(s) are actively editing it."
         }, status=400)
 
-    # Code row cascades with the project; fetching it first would drag
-    # content + ydoc_state through the pooler for nothing.
+    # Code row cascades with the project; clear cached Redis state too
+    pid = project.id
     project.delete()
+    try:
+        cleanup_project_redis_keys(pid)
+    except Exception as e:
+        print(f"Non-fatal Redis cleanup error for deleted project {pid}: {e}")
     return Response({"message": "Project deleted"}, status=200)
 
 
@@ -198,7 +206,7 @@ def validate_share_link(request):
         if data.get('type') != 'share_link':
             return Response({"error": "Invalid token type"}, status=400)
 
-        project = Project.objects.get(id=data['pid'])
+        project = Project.objects.only("id", "project_name").get(id=data['pid'])
         
         return Response({
             "project_id": project.id,
