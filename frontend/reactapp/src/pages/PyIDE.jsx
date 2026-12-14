@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { jwtDecode } from "jwt-decode";
 import { saveAs } from 'file-saver';
@@ -9,10 +9,9 @@ import Anser from "anser";
 
 // CodeMirror
 import CodeMirror from "@uiw/react-codemirror";
-import { python } from "@codemirror/lang-python";
-import { oneDark } from "@codemirror/theme-one-dark";
 import { StateField, StateEffect, Transaction, EditorState } from "@codemirror/state";
 import { Decoration, EditorView } from "@codemirror/view";
+import { pyTogetherEditorTheme } from "../editor/editorTheme";
 
 // Y.js
 import * as Y from 'yjs';
@@ -32,6 +31,7 @@ import { ShareModal } from "../components/Modals/ShareModal";
 import { usePyRunner } from "../hooks/usePyRunner";
 import { useVoiceChat } from "../hooks/useVoiceChat";
 import { useSharedCanvas } from "../hooks/useSharedCanvas";
+import { usePythonEditor } from "../hooks/usePythonEditor";
 import {
   loadPersistedYDoc,
   savePersistedYDoc,
@@ -109,7 +109,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     localStorage.setItem('consoleShowTimestamps', String(showTimestamps));
   }, [showTimestamps]);
 
-  const deletionWarningFilter = EditorState.transactionFilter.of(tr => {
+  const deletionWarningFilter = useMemo(() => EditorState.transactionFilter.of(tr => {
     const userEvent = tr.annotation(Transaction.userEvent);
     if (userEvent === "confirmed_large_deletion") return tr;
 
@@ -132,7 +132,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       return [];
     }
     return tr;
-  });
+  }), []);
 
   // Refs
   const ydocRef = useRef(null);
@@ -173,9 +173,9 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
   // Look for the token in the URL first. Fallback to state just in case.
   const shareToken = searchParams.get("shareToken") || location.state?.shareToken;
 
-  // Save session for "Welcome back"
+  // Save session for "Welcome back" only after confirming project synced
   useEffect(() => {
-    if (groupId && projectId) {
+    if (isSynced && groupId && projectId) {
       const projectData = {
         groupId,
         projectId,
@@ -185,7 +185,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
 
       localStorage.setItem('previousProjectData', JSON.stringify(projectData));
     }
-  }, [groupId, projectId, projectName, shareToken]);
+  }, [isSynced, groupId, projectId, projectName, shareToken]);
 
   useEffect(() => {
     if (!location.state?.projectName && groupId && projectId) {
@@ -219,13 +219,25 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         } catch (err) {
           console.error("Failed to fetch project details", err);
           let fallbackName = "Unknown Project";
-          try {
-            const cached = JSON.parse(localStorage.getItem('previousProjectData') || 'null');
-            if (cached && String(cached.projectId) === String(projectId) && cached.projectName) {
-              fallbackName = cached.projectName;
+          const status = err?.response?.status;
+          if (status === 404 || status === 403) {
+            try {
+              const stored = JSON.parse(localStorage.getItem('previousProjectData') || 'null');
+              if (stored && String(stored.projectId) === String(projectId)) {
+                localStorage.removeItem('previousProjectData');
+              }
+            } catch (storageErr) {
+              console.error("Failed to clear stale previousProjectData", storageErr);
             }
-          } catch {
-            // ignore storage parse error
+          } else {
+            try {
+              const cached = JSON.parse(localStorage.getItem('previousProjectData') || 'null');
+              if (cached && String(cached.projectId) === String(projectId) && cached.projectName) {
+                fallbackName = cached.projectName;
+              }
+            } catch {
+              // ignore storage parse error
+            }
           }
           setProjectName(fallbackName);
           setTempName(fallbackName);
@@ -247,9 +259,29 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
   const runner = usePyRunner();
   const voice = useVoiceChat(wsRef, myUserId);
   const canvas = useSharedCanvas(ydocRef, isConnected, isSynced, docRevision);
+  const pyEditor = usePythonEditor(editorViewRef);
 
   runnerRef.current = runner;
   voiceRef.current = voice;
+
+  useEffect(() => {
+    if (isSynced && ytextRef.current) {
+      pyEditor.applyDetectedIndent(ytextRef.current.toString());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isSynced, docRevision]);
+
+  const editorExtensions = useMemo(() => {
+    if (!isSynced || !ytextRef.current || !awarenessRef.current) {
+      return [];
+    }
+    return [
+      ...pyEditor.baseExtensions,
+      yCollab(ytextRef.current, awarenessRef.current, { undoManager: codeUndoManagerRef.current }),
+      errorLineField,
+      deletionWarningFilter,
+    ];
+  }, [isSynced, docRevision, pyEditor.baseExtensions, deletionWarningFilter]);
 
   // Global error boundary for CodeMirror crashes
   useEffect(() => {
@@ -541,7 +573,13 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       };
     };
 
-    const replaceYDocForNewEpoch = (serverStateBytes, serverSvBytes, newEpoch, preservedOfflineText) => {
+    const replaceYDocForNewEpoch = (
+      serverStateBytes,
+      serverSvBytes,
+      newEpoch,
+      preservedOfflineText,
+      preservedOfflineDrawings = null
+    ) => {
       const prevUserAwareness = awarenessRef.current?.getLocalState()?.user || null;
       docCleanupRef.current?.();
       pendingUpdatesRef.current = [];
@@ -561,9 +599,18 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         awarenessRef.current.setLocalStateField("user", prevUserAwareness);
       }
 
+      let restored = false;
       if (preservedOfflineText !== null && preservedOfflineText !== freshDoc.getText('codetext').toString()) {
         applyTextReplacement(freshDoc, preservedOfflineText, 'epoch-recovery');
-      } else {
+        restored = true;
+      }
+      if (preservedOfflineDrawings && preservedOfflineDrawings.length > 0 && freshDoc.getArray('drawings').length === 0) {
+        freshDoc.transact(() => {
+          freshDoc.getArray('drawings').push(preservedOfflineDrawings);
+        }, 'epoch-recovery');
+        restored = true;
+      }
+      if (!restored) {
         hasUnsyncedEditsRef.current = false;
         refreshUnsentCount();
         scheduleIdbSave(false, true);
@@ -691,6 +738,14 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       // Auth rejections: allow one refresh retry for expired JWT (4001), never for 4003
       if (closeCode === 4003) {
         await clearPersistedYDoc(projectId);
+        try {
+          const stored = JSON.parse(localStorage.getItem('previousProjectData') || 'null');
+          if (stored && String(stored.projectId) === String(projectId)) {
+            localStorage.removeItem('previousProjectData');
+          }
+        } catch (storageErr) {
+          console.error("Failed to clear stale previousProjectData", storageErr);
+        }
         voiceRef.current?.leaveCall();
         navigate("/home");
         return;
@@ -869,7 +924,8 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
                   serverPayloadBytes,
                   serverSvBytes,
                   res.docEpoch,
-                  res.preservedOfflineText
+                  res.preservedOfflineText,
+                  res.preservedOfflineDrawings
                 );
                 isSyncedRef.current = true;
                 setIsSynced(true);
@@ -1043,7 +1099,11 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     docCleanupRef.current = bindYDocInstance(initialDoc, { initialEpoch: null, initialUnsynced: false });
 
     const handleVisibilityOrPageHide = (event) => {
-      if (event?.type === 'pagehide' || document.visibilityState === 'hidden') {
+      if (
+        event?.type === 'pagehide' ||
+        event?.type === 'beforeunload' ||
+        document.visibilityState === 'hidden'
+      ) {
         if (hasUnsyncedEditsRef.current && ydocRef.current) {
           saveEmergencyLocalBackup(projectId, {
             state: Y.encodeStateAsUpdate(ydocRef.current),
@@ -1075,6 +1135,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     };
 
     window.addEventListener('pagehide', handleVisibilityOrPageHide);
+    window.addEventListener('beforeunload', handleVisibilityOrPageHide);
     document.addEventListener('visibilitychange', handleVisibilityOrPageHide);
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
@@ -1100,6 +1161,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     return () => {
       isUnmountingRef.current = true;
       window.removeEventListener('pagehide', handleVisibilityOrPageHide);
+      window.removeEventListener('beforeunload', handleVisibilityOrPageHide);
       document.removeEventListener('visibilitychange', handleVisibilityOrPageHide);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
@@ -1337,18 +1399,14 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
               height="100%"
               className="h-full text-sm"
               value={ytextRef.current.toString()}
-              theme={oneDark}
-              extensions={[
-                python(),
-                yCollab(ytextRef.current, awarenessRef.current, { undoManager: codeUndoManagerRef.current }),
-                errorLineField,
-                deletionWarningFilter
-              ]}
+              theme={pyTogetherEditorTheme}
+              extensions={editorExtensions}
               onChange={(value) => {
                 if (!ytextRef.current && !isConnected) setCode(value);
               }}
               onCreateEditor={(view) => {
                 editorViewRef.current = view;
+                pyEditor.syncEditorIndentOnCreate(view);
               }}
               basicSetup={{
                 lineNumbers: true,
@@ -1582,6 +1640,11 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         onRun={() => runner.runCode(ytextRef.current ? ytextRef.current.toString() : code)}
         onStop={runner.stopCode}
         onDownloadOption={handleDownload}
+        indentSize={pyEditor.indentSize}
+        onToggleIndent={pyEditor.toggleIndentSize}
+        onFormatCode={pyEditor.formatCurrentCode}
+        isFormatting={pyEditor.isFormatting}
+        formatNotice={pyEditor.formatNotice}
       />
 
       <ShareModal
