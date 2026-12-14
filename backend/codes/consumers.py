@@ -472,13 +472,16 @@ class YjsCodeConsumer(AsyncJsonWebsocketConsumer):
         except Exception as e:
             print(f"Error sending voice room update: {e}")
 
-    @database_sync_to_async
-    def _validate_membership(self, user, group_id, project_id):
+    def _validate_membership_sync(self, user, group_id, project_id):
         return Project.objects.filter(
             id=project_id,
             group_id=group_id,
             group__group_members=user,
         ).exists()
+
+    @database_sync_to_async
+    def _validate_membership(self, user, group_id, project_id):
+        return self._validate_membership_sync(user, group_id, project_id)
 
     def _init_ydoc_from_content_sync(self, project_id):
         # Load only plain text on a Redis miss and encode directly in lib0 v1 (no y_py.get_text leak)

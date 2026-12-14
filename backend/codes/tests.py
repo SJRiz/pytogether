@@ -593,10 +593,14 @@ class YjsConsumerAsyncTests(TransactionTestCase):
 
     def test_validate_membership_uses_single_query(self):
         consumer = YjsCodeConsumer()
+        # Run sync helper on the test thread so assertNumQueries captures its SQL
         with self.assertNumQueries(1):
             self.assertTrue(
-                asyncio.run(consumer._validate_membership(self.user, self.group.id, self.project.id))
+                consumer._validate_membership_sync(self.user, self.group.id, self.project.id)
             )
+        self.assertTrue(
+            asyncio.run(consumer._validate_membership(self.user, self.group.id, self.project.id))
+        )
 
     def test_list_groups_avoids_n_plus_1_queries(self):
         other = User.objects.create_user(email="peer@example.com", password="password123")
