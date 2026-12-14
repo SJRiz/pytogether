@@ -121,6 +121,22 @@ def cleanup_project_redis_keys(project_id):
     pipe.execute()
 
 
+def reset_ephemeral_ws_presence():
+    """Clear stale live-socket presence keys on ASGI boot after an ungraceful crash.
+
+    Keeps project_ydoc/sv/epoch/saved_hash, projects:dirty, profiles, and daily stats intact.
+    """
+    try:
+        keys = list(SYNC_REDIS.scan_iter("project_active:*"))
+        keys.extend(SYNC_REDIS.scan_iter("voice_room:*"))
+        keys.append(ACTIVE_PROJECTS_SET)
+        keys.append("current_ws_connections")
+        if keys:
+            SYNC_REDIS.delete(*keys)
+    except Exception as e:
+        print(f"Non-fatal error resetting ephemeral WS presence on boot: {e}")
+
+
 def clear_dirty_if_unchanged(project_id, expected_bytes):
     if expected_bytes is None:
         SYNC_REDIS.srem(DIRTY_PROJECTS_SET, str(project_id))

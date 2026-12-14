@@ -165,6 +165,14 @@ class FakeRedis:
     def hlen(self, key):
         return len(self.hashes.get(key, {}))
 
+    def scan_iter(self, pattern):
+        import fnmatch
+        all_keys = set(self.kv.keys()) | set(self.sets.keys()) | set(self.hashes.keys())
+        for k in all_keys:
+            ks = k.decode("utf-8") if isinstance(k, bytes) else k
+            if fnmatch.fnmatch(ks, pattern):
+                yield k
+
     def eval(self, script, numkeys, *args):
         if "SREM" in script:
             ydoc_k, dirty_k, expected, member = args[0], args[1], args[2], args[3]
@@ -619,3 +627,24 @@ class YjsConsumerAsyncTests(TransactionTestCase):
         self.assertEqual(len(resp.json()), 7)
         # Constant queries (groups + owner join, prefetched members) instead of 1 + 2*7 = 15
         self.assertLessEqual(len(ctx.captured_queries), 3)
+
+    def test_reset_ephemeral_ws_presence_clears_presence_but_keeps_ydoc_and_dirty(self):
+        from utils import redis_helpers
+
+        self.fake_redis.hashes[redis_helpers.active_set_key(self.project.id)] = {"1": 2}
+        self.fake_redis.sadd(redis_helpers.voice_room_key(self.project.id), "1")
+        self.fake_redis.sadd(redis_helpers.ACTIVE_PROJECTS_SET, str(self.project.id))
+        self.fake_redis.set("current_ws_connections", b"5")
+        self.fake_redis.set(ydoc_key(self.project.id), b"keep-ydoc")
+        self.fake_redis.sadd(DIRTY_PROJECTS_SET, str(self.project.id))
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            redis_helpers.reset_ephemeral_ws_presence()
+
+        self.assertEqual(self.fake_redis.hlen(redis_helpers.active_set_key(self.project.id)), 0)
+        self.assertEqual(self.fake_redis.exists(redis_helpers.voice_room_key(self.project.id)), 0)
+        self.assertEqual(self.fake_redis.exists(redis_helpers.ACTIVE_PROJECTS_SET), 0)
+        self.assertIsNone(self.fake_redis.get("current_ws_connections"))
+        # Durable Redis YDoc state and dirty set must remain intact
+        self.assertEqual(self.fake_redis.get(ydoc_key(self.project.id)), b"keep-ydoc")
+        self.assertTrue(self.fake_redis.sismember(DIRTY_PROJECTS_SET, str(self.project.id)))
