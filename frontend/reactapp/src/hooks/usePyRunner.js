@@ -1,56 +1,148 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { runCodeTask, taskClient } from "../pyrunner/TaskClient.js";
+import {
+  runCodeTask,
+  taskClient,
+  pushUiEvent,
+  setUiMouseState,
+  stopUiTask,
+} from "../pyrunner/TaskClient.js";
+
+function playBase64Audio(base64Data, volume = 1.0, loops = 0) {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!playBase64Audio.ctx) {
+      playBase64Audio.ctx = new AudioCtx();
+    }
+    const ctx = playBase64Audio.ctx;
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+    const binStr = atob(base64Data);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+    ctx.decodeAudioData(bytes.buffer.slice(0))
+      .then((audioBuf) => {
+        const src = ctx.createBufferSource();
+        const gain = ctx.createGain();
+        gain.gain.value = Math.max(0, Math.min(1, volume));
+        src.buffer = audioBuf;
+        src.loop = loops === -1;
+        src.connect(gain);
+        gain.connect(ctx.destination);
+        src.start(0);
+      })
+      .catch(() => {});
+  } catch {
+    // Ignore audio playback errors
+  }
+}
 
 export function usePyRunner() {
   const [isLoading, setIsLoading] = useState(true);
   const [isRunning, setIsRunning] = useState(false);
   const [waitingForInput, setWaitingForInput] = useState(false);
   const [consoleOutput, setConsoleOutput] = useState([]);
-  const [plotSrc, setPlotSrc] = useState(null);
+  const [plotSrc, setPlotSrcState] = useState(null);
+  const [displayMode, setDisplayMode] = useState(null); // null | 'image' | 'pygame' | 'turtle' | 'tkinter'
+  const [displayState, setDisplayState] = useState(null);
   const [errorLine, setErrorLine] = useState(null);
 
   const inputRef = useRef(null);
   const terminalRef = useRef(null);
+  const frameHandlerRef = useRef(null);
+  const pendingFrameRef = useRef(null);
+  const turtleHandlerRef = useRef(null);
+  const pendingTurtleCmdsRef = useRef([]);
+  const tkwebHandlerRef = useRef(null);
+  const pendingTkwebMsgsRef = useRef([]);
+
+  const setPlotSrc = useCallback((src) => {
+    setPlotSrcState(src);
+    if (src) {
+      setDisplayMode("image");
+      setDisplayState({ src });
+    } else {
+      setDisplayMode((prev) => (prev === "image" ? null : prev));
+      setDisplayState((prev) => (prev?.src ? null : prev));
+    }
+  }, []);
+
+  const clearDisplay = useCallback(() => {
+    if (pendingFrameRef.current?.bitmap) {
+      pendingFrameRef.current.bitmap.close();
+    }
+    pendingFrameRef.current = null;
+    pendingTurtleCmdsRef.current = [];
+    pendingTkwebMsgsRef.current = [];
+    setPlotSrcState(null);
+    setDisplayMode(null);
+    setDisplayState(null);
+  }, []);
+
+  const registerFrameHandler = useCallback((handler) => {
+    frameHandlerRef.current = handler;
+    if (handler && pendingFrameRef.current) {
+      const frame = pendingFrameRef.current;
+      pendingFrameRef.current = null;
+      handler(frame);
+    }
+  }, []);
+
+  const registerTurtleHandler = useCallback((handler) => {
+    turtleHandlerRef.current = handler;
+    if (handler && pendingTurtleCmdsRef.current.length > 0) {
+      const queued = pendingTurtleCmdsRef.current.splice(0);
+      queued.forEach((cmd) => handler(cmd));
+    }
+  }, []);
+
+  const registerTkwebHandler = useCallback((handler) => {
+    tkwebHandlerRef.current = handler;
+    if (handler && pendingTkwebMsgsRef.current.length > 0) {
+      const queued = pendingTkwebMsgsRef.current.splice(0);
+      queued.forEach((msg) => handler(msg));
+    }
+  }, []);
 
   const clearConsole = useCallback(() => {
     setConsoleOutput([]);
   }, []);
 
-  const addConsoleEntry = useCallback((content, type = 'output', timestamp = new Date()) => {
-    setConsoleOutput(prev => {
-      const strippedContent = content.replace(/^\r+/, '');
+  const addConsoleEntry = useCallback((content, type = "output", timestamp = new Date()) => {
+    setConsoleOutput((prev) => {
+      const strippedContent = content.replace(/^\r+/, "");
 
-      // If the chunk is literally just empty spaces or stray newlines, append it normally
-      if (content.startsWith('\r') && strippedContent.trim() === '') {
+      if (content.startsWith("\r") && strippedContent.trim() === "") {
         return [
           ...prev,
-          { id: Date.now() + Math.random(), content: strippedContent, type, timestamp }
+          { id: Date.now() + Math.random(), content: strippedContent, type, timestamp },
         ];
       }
 
-      if (content.startsWith('\r') && prev.length > 0) {
+      if (content.startsWith("\r") && prev.length > 0) {
         const lastEntry = prev[prev.length - 1];
 
-        if (lastEntry.content.endsWith('\n')) {
+        if (lastEntry.content.endsWith("\n")) {
           return [
             ...prev,
-            { id: Date.now() + Math.random(), content: strippedContent, type, timestamp }
+            { id: Date.now() + Math.random(), content: strippedContent, type, timestamp },
           ];
         }
 
-        // Otherwise, overwrite the previous entry (this is the actual tqdm frame update)
         if (lastEntry.type === type) {
           return [
             ...prev.slice(0, -1),
-            { ...lastEntry, content: strippedContent, timestamp }
+            { ...lastEntry, content: strippedContent, timestamp },
           ];
         }
       }
 
-      // Standard append for regular output
       return [
         ...prev,
-        { id: Date.now() + Math.random(), content: strippedContent, type, timestamp }
+        { id: Date.now() + Math.random(), content: strippedContent, type, timestamp },
       ];
     });
   }, []);
@@ -77,60 +169,124 @@ export function usePyRunner() {
   useEffect(() => {
     terminalRef.current = {
       pushToStdout: (parts) => {
-        parts.forEach(part => {
-          if (part.type === 'show_image') {
-            setPlotSrc(`data:image/${part.format};base64,${part.data}`);
-          } else if (part.type === 'input_prompt') {
+        parts.forEach((part) => {
+          if (part.type === "show_image") {
+            const src = `data:image/${part.format};base64,${part.data}`;
+            setPlotSrcState(src);
+            setDisplayMode("image");
+            setDisplayState({ src });
+          } else if (part.type === "system") {
+            addConsoleEntry(part.text, "system");
+          } else if (part.type === "input_prompt") {
             addConsoleEntry(part.text, "system");
             setWaitingForInput(true);
-          }
-          // Handle Errors and STDERR
-          else if (part.type === 'internal_error' || part.type === 'stderr') {
-            // lol
+          } else if (part.type === "internal_error" || part.type === "stderr") {
             if (part.text.includes("TqdmMonitorWarning")) return;
-
             if (!part.text.trim()) return;
             if (part.text.includes("SystemExit:")) return;
 
-            const isProgressBar = part.text.startsWith('\r');
-            const logType = isProgressBar ? 'output' : 'error';
+            const isProgressBar = part.text.startsWith("\r");
+            const logType = isProgressBar ? "output" : "error";
 
             addConsoleEntry(part.text, logType);
 
-            // Only parse line numbers if it's actually an error
             if (!isProgressBar) {
               const matches = [...part.text.matchAll(/File "\/main\.py", line (\d+)/g)];
               if (matches.length > 0) {
                 const lastMatch = matches[matches.length - 1];
-                setErrorLine(parseInt(lastMatch[1]));
+                setErrorLine(parseInt(lastMatch[1], 10));
               }
             }
           } else {
-            // Standard Output
             addConsoleEntry(part.text, "output");
           }
         });
       },
+      handleUiMessage: (msg) => {
+        if (!msg || !msg.kind) return;
+
+        if (msg.kind === "pygame_init") {
+          setDisplayMode("pygame");
+          setDisplayState({
+            width: msg.width || 640,
+            height: msg.height || 480,
+            caption: msg.caption || "Pygame Window",
+          });
+        } else if (msg.kind === "pygame_caption") {
+          setDisplayState((prev) => (prev ? { ...prev, caption: msg.caption } : prev));
+        } else if (msg.kind === "pygame_frame" || msg.kind === "pygame_frame_rgba") {
+          if (frameHandlerRef.current) {
+            frameHandlerRef.current(msg);
+          } else {
+            if (pendingFrameRef.current?.bitmap) {
+              pendingFrameRef.current.bitmap.close();
+            }
+            pendingFrameRef.current = msg;
+          }
+        } else if (msg.kind === "pygame_sound") {
+          playBase64Audio(msg.data, msg.volume, msg.loops);
+        } else if (msg.kind === "bt_init") {
+          pendingTurtleCmdsRef.current = msg.command ? [msg.command] : [];
+          setDisplayMode("turtle");
+          setDisplayState({
+            html: msg.html,
+            title: msg.title || "Basthon Turtle",
+            sessionId: Date.now() + Math.random(),
+          });
+        } else if (msg.kind === "bt_title") {
+          setDisplayState((prev) =>
+            prev ? { ...prev, title: msg.title || "Basthon Turtle" } : prev
+          );
+        } else if (msg.kind === "bt_command") {
+          if (turtleHandlerRef.current) {
+            turtleHandlerRef.current(msg.command);
+          } else {
+            pendingTurtleCmdsRef.current.push(msg.command);
+          }
+        } else if (msg.kind === "tkweb_open") {
+          pendingTkwebMsgsRef.current = [];
+          setDisplayMode("tkinter");
+          setDisplayState({
+            cid: msg.cid,
+            html: msg.html,
+            sessionId: Date.now() + Math.random(),
+            closed: false,
+          });
+        } else if (msg.kind === "tkweb_send") {
+          if (tkwebHandlerRef.current) {
+            tkwebHandlerRef.current(msg.message);
+          } else {
+            pendingTkwebMsgsRef.current.push(msg.message);
+          }
+        } else if (msg.kind === "tkweb_closed") {
+          setDisplayState((prev) => (prev ? { ...prev, closed: true } : prev));
+        }
+      },
       clearStdout: () => {
         setConsoleOutput([]);
-        setPlotSrc(null);
+        clearDisplay();
       },
       focusTerminal: () => inputRef.current?.focus(),
     };
-  }, [addConsoleEntry]);
+  }, [addConsoleEntry, clearDisplay]);
+
+  const sendUiEvent = useCallback((event) => {
+    pushUiEvent(event);
+  }, []);
 
   const runCode = async (codeString) => {
     if (isLoading || isRunning) return;
     setIsRunning(true);
     setErrorLine(null);
-    setPlotSrc(null);
+    clearDisplay();
     addConsoleEntry(">>> Running...", "input");
 
     try {
       await runCodeTask(
         { input: codeString },
         (parts) => terminalRef.current.pushToStdout(parts),
-        () => terminalRef.current.focusTerminal()
+        () => terminalRef.current.focusTerminal(),
+        (msg) => terminalRef.current.handleUiMessage(msg)
       );
       if (!waitingForInput) addConsoleEntry(">>> Completed", "system");
     } catch (err) {
@@ -149,6 +305,7 @@ export function usePyRunner() {
   };
 
   const stopCode = () => {
+    stopUiTask();
     taskClient.interrupt();
     setWaitingForInput(false);
     setIsRunning(false);
@@ -168,6 +325,8 @@ export function usePyRunner() {
     waitingForInput,
     consoleOutput,
     plotSrc,
+    displayMode,
+    displayState,
     errorLine,
     inputRef,
     runCode,
@@ -176,6 +335,12 @@ export function usePyRunner() {
     setConsoleOutput,
     clearConsole,
     setErrorLine,
-    setPlotSrc
+    setPlotSrc,
+    clearDisplay,
+    registerFrameHandler,
+    registerTurtleHandler,
+    registerTkwebHandler,
+    sendUiEvent,
+    setUiMouseState,
   };
 }

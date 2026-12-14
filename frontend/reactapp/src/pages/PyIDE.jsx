@@ -26,6 +26,8 @@ import api from "../../axiosConfig";
 
 // Hooks & Components
 import CodeLayout from "../components/CodeLayout";
+import DisplayPane from "../components/DisplayPane";
+import { getDisplayTitle } from "../utils/displayHelpers";
 import { ShareModal } from "../components/Modals/ShareModal";
 import { usePyRunner } from "../hooks/usePyRunner";
 import { useVoiceChat } from "../hooks/useVoiceChat";
@@ -1551,8 +1553,12 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         chatContent={chatSlot}
         chatMessageCount={chatMessages.length}
         chatInputContent={chatInputSlot}
-        plotContent={runner.plotSrc ? <img src={runner.plotSrc} alt="Plot" style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', background: 'white' }} /> : null}
-        onClearPlot={() => runner.setPlotSrc(null)}
+        plotContent={runner.displayMode ? <DisplayPane runner={runner} /> : null}
+        displayTitle={getDisplayTitle(runner.displayMode)}
+        onClearPlot={() => {
+          if (runner.isRunning) runner.sendUiEvent({ type: 'quit' });
+          runner.clearDisplay();
+        }}
         inputContent={inputSlot}
         voiceControls={voiceSlot}
         drawingControls={drawingSlot}

@@ -18,6 +18,8 @@ import api from "../../axiosConfig";
 
 // Components & Hooks
 import CodeLayout from "../components/CodeLayout";
+import DisplayPane from "../components/DisplayPane";
+import { getDisplayTitle } from "../utils/displayHelpers";
 import { usePyRunner } from "../hooks/usePyRunner";
 import { useLocalCanvas } from "../hooks/useLocalCanvas";
 
@@ -331,15 +333,13 @@ export default function OfflinePlayground() {
             onToggleTimestamps={() => setShowTimestamps(s => !s)}
             inputContent={inputSlot}
 
-            // Plot
-            plotContent={runner.plotSrc ? (
-                <img
-                    src={runner.plotSrc}
-                    alt="Plot"
-                    style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', background: 'white' }}
-                />
-            ) : null}
-            onClearPlot={() => runner.setPlotSrc(null)}
+            // Plot / GUI Display
+            plotContent={runner.displayMode ? <DisplayPane runner={runner} /> : null}
+            displayTitle={getDisplayTitle(runner.displayMode)}
+            onClearPlot={() => {
+                if (runner.isRunning) runner.sendUiEvent({ type: 'quit' });
+                runner.clearDisplay();
+            }}
 
             // No chat/voice in offline mode
             chatContent={null}
