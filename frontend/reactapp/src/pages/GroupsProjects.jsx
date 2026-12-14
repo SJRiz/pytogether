@@ -17,6 +17,7 @@ import {
 } from "../components/Modals";
 import FeedbackModal from "../components/FeedbackModal";
 import SearchBar from "../components/SearchBar";
+import PyodideNotice from "../components/PyodideNotice";
 
 import { useMsal } from "@azure/msal-react";
 
@@ -326,6 +327,7 @@ export default function GroupsAndProjectsPage() {
 
     return (
         <div className="min-h-screen bg-gray-900 text-gray-100 flex flex-col relative">
+            <PyodideNotice />
             {/* Subtle grid overlay */}
             <div className="fixed inset-0 pointer-events-none z-0 bg-[linear-gradient(to_right,#4f4f4f15_1px,transparent_1px),linear-gradient(to_bottom,#4f4f4f15_1px,transparent_1px)] bg-[size:24px_24px]"></div>
 

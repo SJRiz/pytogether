@@ -26,6 +26,7 @@ import api from "../../axiosConfig";
 // Hooks & Components
 import CodeLayout from "../components/CodeLayout";
 import DisplayPane from "../components/DisplayPane";
+import PyodideNotice from "../components/PyodideNotice";
 import { getDisplayTitle } from "../utils/displayHelpers";
 import { ShareModal } from "../components/Modals/ShareModal";
 import { usePyRunner } from "../hooks/usePyRunner";
@@ -1600,6 +1601,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
 
   return (
     <>
+      <PyodideNotice />
       {sizeWarningToast}
       <CodeLayout
         headerContent={headerSlot}

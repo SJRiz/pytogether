@@ -18,6 +18,7 @@ import api from "../../axiosConfig";
 // Components & Hooks
 import CodeLayout from "../components/CodeLayout";
 import DisplayPane from "../components/DisplayPane";
+import PyodideNotice from "../components/PyodideNotice";
 import { getDisplayTitle } from "../utils/displayHelpers";
 import { usePyRunner } from "../hooks/usePyRunner";
 import { useLocalCanvas } from "../hooks/useLocalCanvas";
@@ -327,6 +328,8 @@ export default function OfflinePlayground() {
     );
 
     return (
+        <>
+        <PyodideNotice />
         <CodeLayout
             // Mode
             isOfflineMode={true}
@@ -377,5 +380,6 @@ export default function OfflinePlayground() {
             isFormatting={pyEditor.isFormatting}
             formatNotice={pyEditor.formatNotice}
         />
+        </>
     );
 }

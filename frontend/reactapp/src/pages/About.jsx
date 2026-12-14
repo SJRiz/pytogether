@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef } from 'react';
 import {
   LogIn, Users, Code, Save, Package, ArrowRight, Zap, Terminal, PenTool, Github,
-  Linkedin, Coffee, CheckCircle2, AlertTriangle
+  Linkedin, Coffee, CheckCircle2, Monitor
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { Helmet } from "react-helmet-async";
@@ -416,7 +416,7 @@ export default function About() {
                   ))}
                 </ul>
                 <div className={`mt-6 pt-6 border-t ${'border-slate-700/50'}`}>
-                  <p className={`text-xs ${'text-slate-500'}`}>Auto-installs imports on the fly.</p>
+                  <p className={`text-xs ${'text-slate-500'}`}>Auto-installs imports on the fly, including Pygame, Tkinter &amp; Turtle.</p>
                 </div>
               </div>
 
@@ -446,19 +446,22 @@ export default function About() {
                 </div>
               </div>
 
-              {/* Disclaimer */}
-              <div className={`col-span-1 md:col-span-2 p-6 rounded-3xl flex items-start gap-4 border ${
-                'bg-amber-900/10 border-amber-500/20'
+              {/* GUI & Graphics Support */}
+              <div className={`col-span-1 md:col-span-2 p-6 rounded-3xl flex items-start gap-4 border transition-colors ${
+                'bg-slate-900/50 border-slate-800 hover:border-purple-500/30'
               }`}>
-                <div className="shrink-0 mt-1">
-                  <AlertTriangle className="w-6 h-6 text-amber-500" />
+                <div className="shrink-0 mt-1 w-10 h-10 bg-purple-500/20 rounded-xl flex items-center justify-center">
+                  <Monitor className="w-5 h-5 text-purple-400" />
                 </div>
                 <div>
-                  <h3 className={`text-lg font-bold mb-1 ${'text-amber-400'}`}>Platform Limitations</h3>
+                  <h3 className={`text-lg font-bold mb-1 ${'text-white'}`}>Pygame, Tkinter &amp; Turtle Support</h3>
                   <p className={`text-sm leading-relaxed ${'text-slate-400'}`}>
-                    Because PyTogether runs entirely in the browser (WASM),
-                    <strong> GUI libraries like Pygame and Tkinter are not supported</strong>.
-                    Though standard I/O and data science libraries (Matplotlib, Numpy) work perfectly.
+                    Go beyond text output right in your browser. PyTogether now supports interactive{' '}
+                    <strong className="text-slate-200">Pygame</strong>,{' '}
+                    <strong className="text-slate-200">Tkinter</strong>, and{' '}
+                    <strong className="text-slate-200">Turtle</strong> apps alongside standard I/O and data science libraries like{' '}
+                    <strong className="text-slate-200">Matplotlib</strong> and{' '}
+                    <strong className="text-slate-200">NumPy</strong>.
                   </p>
                 </div>
               </div>
