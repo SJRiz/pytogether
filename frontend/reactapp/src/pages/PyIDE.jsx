@@ -10,9 +10,9 @@ import Anser from "anser";
 // CodeMirror
 import CodeMirror from "@uiw/react-codemirror";
 import { python } from "@codemirror/lang-python";
-import { oneDark } from "@codemirror/theme-one-dark";
 import { StateField, StateEffect, Transaction, EditorState } from "@codemirror/state";
 import { Decoration, EditorView } from "@codemirror/view";
+import { pyTogetherEditorTheme } from "../editor/editorTheme";
 
 // Y.js
 import * as Y from 'yjs';
@@ -1357,7 +1357,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
               height="100%"
               className="h-full text-sm"
               value={ytextRef.current.toString()}
-              theme={oneDark}
+              theme={pyTogetherEditorTheme}
               extensions={[
                 python(),
                 yCollab(ytextRef.current, awarenessRef.current, { undoManager: codeUndoManagerRef.current }),

@@ -9,9 +9,9 @@ import Anser from "anser";
 // CodeMirror
 import CodeMirror from "@uiw/react-codemirror";
 import { python } from "@codemirror/lang-python";
-import { oneDark } from "@codemirror/theme-one-dark";
 import { StateField, StateEffect } from "@codemirror/state";
 import { Decoration, EditorView } from "@codemirror/view";
+import { pyTogetherEditorTheme } from "../editor/editorTheme";
 
 // API
 import api from "../../axiosConfig";
@@ -246,7 +246,7 @@ export default function OfflinePlayground() {
                 value={code}
                 height="100%"
                 className="h-full text-sm"
-                theme={oneDark}
+                theme={pyTogetherEditorTheme}
                 extensions={[python(), errorLineField]}
                 onChange={(value) => {
                     setCode(value);
