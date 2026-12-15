@@ -64,6 +64,7 @@ class ProWaitlistSignup(models.Model):
     ]
     SOURCE_CHOICES = [
         ("pro_page", "Pro page"),
+        ("in_app_modal", "In-app modal"),
         ("in_app_banner", "In-app banner"),
         ("footer", "Footer"),
         ("nav", "Navbar"),

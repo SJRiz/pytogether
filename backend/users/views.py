@@ -1,7 +1,9 @@
 import requests
 import jwt
+from datetime import timedelta
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.throttling import AnonRateThrottle
@@ -333,4 +335,22 @@ def pro_waitlist(request):
         )
 
     return Response({"status": "ok"}, status=status.HTTP_201_CREATED)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def pro_waitlist_eligibility(request):
+    """Return whether the authenticated user should see the Pro waitlist modal."""
+    already_signed_up = ProWaitlistSignup.objects.filter(
+        Q(user=request.user) | Q(email=request.user.email.lower())
+    ).exists()
+    if already_signed_up:
+        return Response({"eligible": False, "already_signed_up": True})
+
+    account_older_than_day = (timezone.now() - request.user.date_joined) > timedelta(days=1)
+    owns_group = Group.objects.filter(owner=request.user).exists()
+    return Response({
+        "eligible": account_older_than_day and owns_group,
+        "already_signed_up": False,
+    })
 

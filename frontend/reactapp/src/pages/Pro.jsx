@@ -33,7 +33,7 @@ const STUDENT_BAND_OPTIONS = [
 
 const FREE_FEATURES = [
   'Real-time collaborative Python editor',
-  'Zero-setup browser execution (Pyodide)',
+  'Zero-setup browser execution',
   'Shared drawing canvas & voice chat',
   'Groups, projects & share links',
 ];
@@ -50,7 +50,7 @@ const PRO_FEATURES = [
 export default function Pro() {
   const [searchParams] = useSearchParams();
   const sourceParam = searchParams.get('source');
-  const source = ['pro_page', 'in_app_banner', 'footer', 'nav'].includes(sourceParam)
+  const source = ['pro_page', 'in_app_modal', 'in_app_banner', 'footer', 'nav'].includes(sourceParam)
     ? sourceParam
     : 'pro_page';
 
