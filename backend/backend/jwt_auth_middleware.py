@@ -10,7 +10,7 @@ def get_user(user_id):
     from django.contrib.auth import get_user_model
     User = get_user_model()
     try:
-        return User.objects.get(id=user_id)
+        return User.objects.only("id", "email", "is_active").get(id=user_id)
     except User.DoesNotExist:
         from django.contrib.auth.models import AnonymousUser
         return AnonymousUser()

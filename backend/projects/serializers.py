@@ -11,6 +11,8 @@ class ProjectDetailSerializer(serializers.ModelSerializer):
         fields = ["id", "project_name", "created_at", "group", "updated_at"]
 
     def get_updated_at(self, obj):
+        if hasattr(obj, "code_updated_at"):
+            return obj.code_updated_at
         if hasattr(obj, "code") and obj.code is not None:
             return obj.code.updated_at
         return None
@@ -42,7 +44,8 @@ class ProjectCreateSerializer(serializers.ModelSerializer):
         elif template_type == "plt":
             initial_code = settings.PLT_TEMPLATE
         
-        Code.objects.create(project=project, content=initial_code)
+        code = Code.objects.create(project=project, content=initial_code)
+        project.code_updated_at = code.updated_at
         
         return project
 

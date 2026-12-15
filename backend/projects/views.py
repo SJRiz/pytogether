@@ -4,6 +4,7 @@ from rest_framework.response import Response
 from rest_framework import status
 from django.core import signing
 from django.conf import settings
+from django.db.models import F
 from django.db.models.functions import Coalesce
 from decouple import config
 
@@ -11,7 +12,7 @@ from .models import Project
 from usergroups.models import Group
 from codes.models import Code
 from .serializers import ProjectDetailSerializer, ProjectCreateSerializer, ProjectUpdateSerializer
-from utils.redis_helpers import active_set_key, SYNC_REDIS
+from utils.redis_helpers import active_set_key, cleanup_project_redis_keys, SYNC_REDIS
 
 # Helper functions
 def get_group_or_error(group_id):
@@ -22,7 +23,9 @@ def get_group_or_error(group_id):
 
 def get_project_or_error(project_id):
     try:
-        return Project.objects.get(id=project_id)
+        return Project.objects.annotate(
+            code_updated_at=F("code__updated_at")
+        ).get(id=project_id)
     except Project.DoesNotExist:
         return None
 
@@ -39,7 +42,9 @@ def list_projects(request, group_id):
     if not check_membership_or_error(request.user, group):
         return Response({"error": "You are not in this group"}, status=403)
 
-    projects = Project.objects.filter(group=group)
+    projects = Project.objects.filter(group=group).annotate(
+        code_updated_at=F("code__updated_at")
+    )
     serializer = ProjectDetailSerializer(projects, many=True)
 
     project_data = serializer.data
@@ -66,7 +71,7 @@ def get_project(request, group_id, project_id):
     if not group or not project: 
         return Response({"error": "Not found"}, status=404)
         
-    if project.group != group:
+    if project.group_id != group.id:
         return Response({"error": "Project does not belong to this group"}, status=400)
 
     if not check_membership_or_error(request.user, group):
@@ -102,6 +107,8 @@ def edit_project(request, group_id, project_id):
 
     if not group: return Response({"error": "Invalid group"}, status=400)
     if not project: return Response({"error": "Project not found"}, status=404)
+    if project.group_id != group.id:
+        return Response({"error": "Project does not belong to this group"}, status=400)
     if not check_membership_or_error(request.user, group):
         return Response({"error": "Not authorized"}, status=403)
 
@@ -109,7 +116,7 @@ def edit_project(request, group_id, project_id):
     if serializer.is_valid():
         if "project_name" in serializer.validated_data:
             project.project_name = serializer.validated_data["project_name"]
-            project.save()
+            project.save(update_fields=["project_name"])
         return Response(ProjectDetailSerializer(project).data, status=200)
 
     return Response(serializer.errors, status=400)
@@ -118,9 +125,11 @@ def edit_project(request, group_id, project_id):
 @permission_classes([IsAuthenticated])
 def delete_project(request, group_id, project_id):
     group = get_group_or_error(group_id)
-    project = get_project_or_error(project_id)
+    project = Project.objects.filter(id=project_id).only("id", "group_id").first()
 
     if not group or not project: return Response({"error": "Not found"}, status=404)
+    if project.group_id != group.id:
+        return Response({"error": "Project does not belong to this group"}, status=400)
     if not check_membership_or_error(request.user, group):
         return Response({"error": "Not authorized"}, status=403)
 
@@ -131,10 +140,13 @@ def delete_project(request, group_id, project_id):
             "error": f"Cannot delete project while {active_users} user(s) are actively editing it."
         }, status=400)
 
-    if hasattr(project, 'code'):
-        project.code.delete()
-        
+    # Code row cascades with the project; clear cached Redis state too
+    pid = project.id
     project.delete()
+    try:
+        cleanup_project_redis_keys(pid)
+    except Exception as e:
+        print(f"Non-fatal Redis cleanup error for deleted project {pid}: {e}")
     return Response({"message": "Project deleted"}, status=200)
 
 
@@ -192,7 +204,7 @@ def validate_share_link(request):
         if data.get('type') != 'share_link':
             return Response({"error": "Invalid token type"}, status=400)
 
-        project = Project.objects.get(id=data['pid'])
+        project = Project.objects.only("id", "project_name").get(id=data['pid'])
         
         return Response({
             "project_id": project.id,
@@ -250,14 +262,24 @@ def get_snippet_content(request, token):
         if data.get('type') != 'snippet':
             return Response({"error": "Invalid token type"}, status=400)
 
-        project = Project.objects.get(id=data['pid'])
-        
-        code_obj = Code.objects.get(project=project)
-        content = code_obj.content if hasattr(code_obj, 'content') else ""
+        project_name = (
+            Project.objects.filter(id=data['pid'])
+            .values_list("project_name", flat=True)
+            .first()
+        )
+        if project_name is None:
+            raise Project.DoesNotExist
+        content = (
+            Code.objects.filter(project_id=data['pid'])
+            .values_list("content", flat=True)
+            .first()
+        )
+        if content is None:
+            raise Code.DoesNotExist
 
         return Response({
             "code": content,
-            "name": project.project_name
+            "name": project_name
         })
     except (signing.BadSignature, signing.SignatureExpired, Project.DoesNotExist, Code.DoesNotExist):
         return Response({"error": "Snippet not found or expired"}, status=404)
@@ -280,13 +302,13 @@ def global_project_search(request):
         projects = Project.objects.filter(
             group__in=user_groups,
             project_name__icontains=query
-        ).select_related('group', 'code').annotate(
+        ).select_related('group').annotate(
             latest_update=Coalesce('code__updated_at', 'created_at')
         ).order_by('-latest_update')[:20]
 
         data = []
         for p in projects:
-            updated = p.code.updated_at if hasattr(p, 'code') and p.code else p.created_at
+            updated = p.latest_update
             data.append({
                 "id": p.id,
                 "project_name": p.project_name,

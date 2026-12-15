@@ -1,3 +1,5 @@
+from django.contrib.auth import get_user_model
+from django.db.models import Prefetch
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -6,6 +8,8 @@ from .models import Group
 from .serializers import GroupCreateSerializer, GroupDetailSerializer, GroupJoinSerializer, GroupUpdateSerializer
 from datetime import timedelta
 from django.utils import timezone
+
+User = get_user_model()
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
@@ -56,7 +60,14 @@ def list_groups(request):
         user.last_login = now
         user.save(update_fields=['last_login'])
 
-    groups = Group.objects.filter(group_members=user)
+    groups = (
+        Group.objects.filter(group_members=user)
+        .select_related("owner")
+        .only("id", "group_name", "access_code", "owner__id", "owner__email")
+        .prefetch_related(
+            Prefetch("group_members", queryset=User.objects.only("id", "email"))
+        )
+    )
 
     serializer = GroupDetailSerializer(groups, many=True)
     return Response(serializer.data, status=status.HTTP_200_OK)

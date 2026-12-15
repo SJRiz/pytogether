@@ -8,6 +8,7 @@ services:
     restart: unless-stopped
     environment:
       - DJANGO_SETTINGS_MODULE=backend.settings
+      - MALLOC_ARENA_MAX=2
     env_file:
       - ./backend/.env
     depends_on:
@@ -28,6 +29,8 @@ services:
     image: pytogether-backend:latest
     command: celery -A backend worker --concurrency=1 --max-tasks-per-child=100 -l info
     restart: unless-stopped
+    environment:
+      - MALLOC_ARENA_MAX=2
     env_file:
       - ./backend/.env
     depends_on:
