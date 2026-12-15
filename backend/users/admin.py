@@ -1,6 +1,6 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
-from .models import User
+from .models import User, ProWaitlistSignup
 from django.utils.translation import gettext_lazy as _
 
 @admin.register(User)
@@ -20,3 +20,13 @@ class UserAdmin(BaseUserAdmin):
     list_display = ("email", "is_staff", "is_superuser")
     search_fields = ("email",)
     ordering = ("email",)
+
+
+@admin.register(ProWaitlistSignup)
+class ProWaitlistSignupAdmin(admin.ModelAdmin):
+    list_display = ("email", "user", "role", "student_count_band", "source", "consented_at", "created_at")
+    list_filter = ("role", "student_count_band", "source")
+    search_fields = ("email", "user__email", "feature_request")
+    raw_id_fields = ("user",)
+    ordering = ("-created_at",)
+    readonly_fields = ("consented_at", "created_at", "updated_at")

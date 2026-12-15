@@ -3,7 +3,7 @@ import {
   LogIn, Users, Code, Save, Package, ArrowRight, Zap, Terminal, PenTool, Github,
   Linkedin, Coffee, CheckCircle2, Monitor
 } from "lucide-react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, Link } from "react-router-dom";
 import { Helmet } from "react-helmet-async";
 import GitHubButton from 'react-github-btn'
 import liveVideo from '../assets/live.webm';
@@ -98,21 +98,12 @@ export default function About() {
 
             {/* Right side actions */}
             <div className="flex items-center gap-3 sm:gap-6">
-              
-
-              {/* Coffee button */}
-              <a
-                href="https://www.buymeacoffee.com/SJRiz"
-                target="_blank"
-                rel="noreferrer"
-                className="shrink-0"
+              <Link
+                to="/pro?source=nav"
+                className="text-sm font-semibold text-indigo-300 hover:text-white px-3 py-1 rounded-full bg-indigo-500/15 border border-indigo-500/30 hover:bg-indigo-500/25 transition-colors"
               >
-                <img
-                  src="/bmc.png"
-                  alt="Buy Me A Coffee"
-                  className="h-7 sm:h-8 w-auto"
-                />
-              </a>
+                Pro
+              </Link>
 
               {/* GitHub button - hide star count on mobile */}
               <div className="hidden sm:block scale-120 translate-y-[3px]">
@@ -442,7 +433,7 @@ export default function About() {
                     <Users className="w-6 h-6 text-blue-400" />
                   </div>
                   <h3 className={`text-2xl font-bold mb-2 ${'text-white'}`}>Group Management</h3>
-                  <p className={'text-slate-400'}>Create groups, invite via pass code, and manage projects effortlessly. Built-in voice calls and chat for every project. <strong>You can also share snippet and edit links to your friends!</strong></p>
+                  <p className={'text-slate-400'}>Create groups, invite via pass code, and manage projects effortlessly. Built-in voice calls and chat for every project. <strong>You can also share snippet and edit links with others!</strong></p>
                 </div>
               </div>
 
@@ -588,9 +579,20 @@ export default function About() {
             &copy; {new Date().getFullYear()} PyTogether. Built with ❤️ for the Python community.
           </p>
 
-          <a href="mailto:contact@pytogether.org" className="text-blue-400 hover:text-blue-300 text-sm font-medium transition-colors">
-            contact@pytogether.org
-          </a>
+          <div className="flex items-center justify-center gap-6 mb-4 text-sm text-slate-400">
+            <Link to="/pro?source=footer" className="hover:text-blue-400 transition-colors font-medium">
+              Pro
+            </Link>
+            <Link to="/privacy" className="hover:text-blue-400 transition-colors">
+              Privacy Policy
+            </Link>
+            <Link to="/terms" className="hover:text-blue-400 transition-colors">
+              Terms of Service
+            </Link>
+            <a href="mailto:contact@pytogether.org" className="text-blue-400 hover:text-blue-300 font-medium transition-colors">
+              contact@pytogether.org
+            </a>
+          </div>
         </footer>
 
       </div>

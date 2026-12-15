@@ -130,6 +130,7 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'user': '100/minute',
         'anon': '20/minute',
+        'pro_waitlist': '5/minute',
     }
 }
 
