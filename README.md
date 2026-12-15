@@ -133,6 +133,11 @@ The instance is now up and running (may take a couple of minutes on initial laun
 - The `input()` function does not work over HTTP (as service workers do not run over HTTP).  
 - If you want HTTPS, you need to set up a reverse proxy (like NGINX, Traefik, or Caddy) in front of the Docker containers. PyTogether itself will still run over HTTP inside Docker, but the proxy can handle encryption and serve it via HTTPS. Make sure the proxy sets the `X-Forwarded-Proto: https` header so Django handles cookies and CSRF correctly.
 
+## License
+PyTogether's source code is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE) for full terms. Under AGPL-3.0, if you run a modified version of PyTogether over a network (including hosted SaaS deployments), you must make the full source code of your modified version available under AGPL-3.0.
+
+**Branding & Trademarks:** The **PyTogether** name, logo, and `pytogether.org` branding are not covered by the AGPL-3.0 code license and may not be used to confuse users or impersonate the official service.
+
 ## Author
 **Jawad Rizvi**
 
