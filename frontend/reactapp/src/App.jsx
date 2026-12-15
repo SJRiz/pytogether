@@ -12,6 +12,7 @@ import TermsOfService from './pages/TermsOfService';
 import PrivacyPolicy from './pages/PrivacyPolicy';
 import OfflinePlayground from './pages/OfflinePlayground';
 import EmbedPlayground from './pages/EmbedPlayground';
+import Pro from './pages/Pro';
 import SharedProjectHandler from './components/SharedProjectHandler';
 
 
@@ -94,6 +95,10 @@ function App() {
         />
         <Route path="/terms" element={
           <TermsOfService />
+        }
+        />
+        <Route path="/pro" element={
+          <Pro />
         }
         />
         <Route path="/privacy" element={

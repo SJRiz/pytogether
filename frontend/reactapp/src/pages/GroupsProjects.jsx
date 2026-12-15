@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import api from "../../axiosConfig";
-import { useNavigate } from "react-router-dom";
-import { LogOut, Coffee, Github, Mail, Search, Folder, ArrowRight, X, User, ChevronDown, Trash2 } from "lucide-react";
+import { useNavigate, Link } from "react-router-dom";
+import { LogOut, Coffee, Github, Mail, Search, Folder, ArrowRight, X, User, ChevronDown, Trash2, Sparkles } from "lucide-react";
 import { MainContent } from "../components/MainContent";
 
 // Modal components
@@ -19,6 +19,38 @@ import FeedbackModal from "../components/FeedbackModal";
 import SearchBar from "../components/SearchBar";
 
 import { useMsal } from "@azure/msal-react";
+
+const PRO_BANNER_STORAGE_KEY = "pytogether_pro_banner_state";
+const PRO_BANNER_MAX_DISMISSALS = 4;
+const PRO_BANNER_COOLDOWN_MS = 2 * 24 * 60 * 60 * 1000;
+
+const getProBannerState = () => {
+    try {
+        const raw = localStorage.getItem(PRO_BANNER_STORAGE_KEY);
+        if (!raw) return { dismissals: 0, lastDismissedAt: 0 };
+        const parsed = JSON.parse(raw);
+        return {
+            dismissals: Number(parsed?.dismissals) || 0,
+            lastDismissedAt: Number(parsed?.lastDismissedAt) || 0,
+        };
+    } catch {
+        return { dismissals: 0, lastDismissedAt: 0 };
+    }
+};
+
+const shouldShowProBanner = () => {
+    if (localStorage.getItem("pytogether_pro_waitlist_submitted") === "true") {
+        return false;
+    }
+    const { dismissals, lastDismissedAt } = getProBannerState();
+    if (dismissals >= PRO_BANNER_MAX_DISMISSALS) {
+        return false;
+    }
+    if (!lastDismissedAt) {
+        return true;
+    }
+    return Date.now() - lastDismissedAt >= PRO_BANNER_COOLDOWN_MS;
+};
 
 export default function GroupsAndProjectsPage() {
     const [groups, setGroups] = useState([]);
@@ -52,6 +84,7 @@ export default function GroupsAndProjectsPage() {
     const [globalSearchResults, setGlobalSearchResults] = useState([]);
     const [isSearchingGlobal, setIsSearchingGlobal] = useState(false);
     const [isSearchOpen, setIsSearchOpen] = useState(false);
+    const [showProBanner, setShowProBanner] = useState(shouldShowProBanner);
 
     const navigate = useNavigate();
     const { instance } = useMsal();
@@ -74,6 +107,28 @@ export default function GroupsAndProjectsPage() {
             document.removeEventListener("keydown", handleKeyDown);
         };
     }, []);
+
+    useEffect(() => {
+        if (showProBanner && window.umami) {
+            window.umami.track("pro_banner_view");
+        }
+    }, [showProBanner]);
+
+    const handleDismissProBanner = () => {
+        const { dismissals } = getProBannerState();
+        const nextDismissals = dismissals + 1;
+        localStorage.setItem(
+            PRO_BANNER_STORAGE_KEY,
+            JSON.stringify({
+                dismissals: nextDismissals,
+                lastDismissedAt: Date.now(),
+            })
+        );
+        setShowProBanner(false);
+        if (window.umami) {
+            window.umami.track("pro_banner_dismiss", { dismissals: nextDismissals });
+        }
+    };
 
     const handleLogout = async () => {
         setShowAccountMenu(false);
@@ -357,7 +412,7 @@ export default function GroupsAndProjectsPage() {
                             </h1>
                         </div>
 
-                        <div className="hidden md:flex items-center ml-4 pl-4 border-l border-gray-700 h-8">
+                        <div className="hidden md:flex items-center ml-4 pl-4 border-l border-gray-700 h-8 gap-4">
                             <button
                                 onClick={() => setShowFeedbackModal(true)}
                                 className="flex items-center gap-2 text-gray-400 hover:text-blue-400 transition-colors text-sm font-medium"
@@ -366,6 +421,13 @@ export default function GroupsAndProjectsPage() {
                                 <Mail className="w-4 h-4" />
                                 <span className="hidden lg:inline">Feedback</span>
                             </button>
+                            <Link
+                                to="/pro?source=nav"
+                                className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 hover:bg-indigo-500/25 hover:text-white transition-colors text-xs font-semibold"
+                            >
+                                <Sparkles className="w-3.5 h-3.5" />
+                                <span>Pro</span>
+                            </Link>
                         </div>
                     </div>
 
@@ -431,20 +493,10 @@ export default function GroupsAndProjectsPage() {
                     </div>
 
                     <div className="flex items-center gap-4">
-                        <a
-                            href="https://buymeacoffee.com/sjriz"
-                            target="_blank"
-                            rel="noreferrer"
-                            className="hidden md:flex items-center gap-2 text-amber-400 hover:text-amber-300 transition-colors text-sm font-medium mr-3"
-                        >
-                            <Coffee className="w-4 h-4" />
-                        </a>
 
                         <a href="https://github.com/SJRiz/pytogether" target="_blank" rel="noreferrer" className="hidden md:flex items-center gap-2 text-slate-400 hover:text-white transition-colors text-sm font-medium mr-3">
                             <Github className="w-4 h-4" />
                         </a>
-
-                        
 
                         <div className="relative" ref={accountMenuRef}>
                             <button
@@ -494,6 +546,43 @@ export default function GroupsAndProjectsPage() {
                 </div>
             </div>
 
+            {/* Dismissible Pro Waitlist Banner */}
+            {showProBanner && (
+                <div className="relative z-30 bg-slate-900/95 border-b border-indigo-500/30 px-6 py-2.5">
+                    <div className="flex items-center justify-between gap-4">
+                        <div className="flex-1 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs sm:text-sm text-slate-200">
+                            <span className="inline-flex items-center gap-1.5 text-indigo-300 font-semibold">
+                                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                                PyTogether Pro
+                            </span>
+                            <span className="text-slate-300">
+                                Teaching or interviewing with PyTogether? Pro is coming — synced console, permissions, file I/O + images. Only the host needs Pro. Join the waitlist for founding pricing.
+                            </span>
+                            <Link
+                                to="/pro?source=in_app_banner"
+                                onClick={() => {
+                                    if (window.umami) {
+                                        window.umami.track("pro_banner_click");
+                                    }
+                                }}
+                                className="inline-flex items-center gap-1 font-semibold text-indigo-300 hover:text-white underline underline-offset-4 transition-colors shrink-0"
+                            >
+                                Join waitlist
+                                <ArrowRight className="w-3.5 h-3.5" />
+                            </Link>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={handleDismissProBanner}
+                            aria-label="Dismiss PyTogether Pro banner"
+                            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800/80 transition-colors shrink-0 cursor-pointer"
+                        >
+                            <X className="w-4 h-4" />
+                        </button>
+                    </div>
+                </div>
+            )}
+
             {/* Main Content */}
             <div className="flex-grow">
                 <MainContent
@@ -527,6 +616,7 @@ export default function GroupsAndProjectsPage() {
 
                     {/* Footer Links */}
                     <div className="flex gap-6 text-sm text-gray-400">
+                        <Link to="/pro?source=footer" className="hover:text-blue-400 transition-colors">Pro</Link>
                         <a href="/privacy" className="hover:text-blue-400 transition-colors">Privacy Policy</a>
                         <a href="/terms" className="hover:text-blue-400 transition-colors">Terms of Service</a>
                         <a href="mailto:contact@pytogether.org" className="hover:text-blue-400 transition-colors">Contact</a>

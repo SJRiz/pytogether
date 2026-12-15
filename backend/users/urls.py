@@ -1,5 +1,5 @@
 from django.urls import path
-from .views import register, me, google_login, microsoft_login, logout, delete_account, feedback
+from .views import register, me, google_login, microsoft_login, logout, delete_account, feedback, pro_waitlist
 from .tokens import CookieTokenRefreshView
 from users.views import email_token_obtain_pair
 from projects import views as project_views 
@@ -26,4 +26,5 @@ urlpatterns = [
     path("auth/register/", register, name="register"),
     path("me/", me, name="me"),
     path("feedback/", feedback, name="feedback"),
+    path("pro-waitlist/", pro_waitlist, name="pro_waitlist"),
 ]

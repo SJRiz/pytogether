@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin, BaseUserManager
 
@@ -46,3 +47,46 @@ class Feedback(models.Model):
 
     def __str__(self):
         return f"Feedback from {self.user.email} - {self.rating} stars"
+
+
+class ProWaitlistSignup(models.Model):
+    ROLE_CHOICES = [
+        ("teach", "Teach / tutor"),
+        ("interview", "Interview / hire"),
+        ("learn", "Learn"),
+        ("other", "Other"),
+    ]
+    STUDENT_BAND_CHOICES = [
+        ("1-5", "1-5"),
+        ("6-20", "6-20"),
+        ("20+", "20+"),
+        ("na", "n/a"),
+    ]
+    SOURCE_CHOICES = [
+        ("pro_page", "Pro page"),
+        ("in_app_banner", "In-app banner"),
+        ("footer", "Footer"),
+        ("nav", "Navbar"),
+    ]
+
+    email = models.EmailField(unique=True)
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="pro_waitlist_signup",
+    )
+    role = models.CharField(max_length=20, choices=ROLE_CHOICES, blank=True, null=True)
+    student_count_band = models.CharField(max_length=10, choices=STUDENT_BAND_CHOICES, blank=True, null=True)
+    feature_request = models.TextField(blank=True, default="")
+    source = models.CharField(max_length=32, choices=SOURCE_CHOICES, default="pro_page")
+    consented_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.email} ({self.role or 'unspecified'})"

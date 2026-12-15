@@ -1,9 +1,10 @@
 import requests
 import jwt
 from django.contrib.auth import get_user_model
-from django.db import transaction
-from rest_framework.decorators import api_view, permission_classes
+from django.db import IntegrityError, transaction
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.throttling import AnonRateThrottle
 from rest_framework.response import Response
 from rest_framework import status
 from .serializers import RegisterSerializer, UserSerializer
@@ -14,8 +15,8 @@ from django.conf import settings
 from utils.daily_logger import track_user_sync
 from utils.redis_helpers import SYNC_REDIS, user_profile_key
 from usergroups.models import Group
-from .models import Feedback
-from .serializers import FeedbackSerializer
+from .models import Feedback, ProWaitlistSignup
+from .serializers import FeedbackSerializer, ProWaitlistSerializer
 
 User = get_user_model()
 
@@ -279,4 +280,57 @@ def feedback(request):
         )
         
         return Response(FeedbackSerializer(feedback_obj).data)
+
+
+class ProWaitlistThrottle(AnonRateThrottle):
+    scope = "pro_waitlist"
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([ProWaitlistThrottle])
+def pro_waitlist(request):
+    """Add a PyTogether Pro waitlist signup once per user/email (with honeypot + rate limit)."""
+    if (request.data.get("website") or "").strip():
+        return Response({"status": "ok"}, status=status.HTTP_200_OK)
+
+    user = request.user if request.user.is_authenticated else None
+    if user is not None and ProWaitlistSignup.objects.filter(user=user).exists():
+        return Response(
+            {"detail": "You are already on the waitlist."},
+            status=status.HTTP_409_CONFLICT,
+        )
+
+    serializer = ProWaitlistSerializer(data=request.data)
+    if not serializer.is_valid():
+        first_error = next(iter(serializer.errors.values()))[0]
+        return Response(
+            {"detail": str(first_error), **serializer.errors},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    data = serializer.validated_data
+    if ProWaitlistSignup.objects.filter(email=data["email"]).exists():
+        return Response(
+            {"detail": "This email is already on the waitlist."},
+            status=status.HTTP_409_CONFLICT,
+        )
+
+    try:
+        ProWaitlistSignup.objects.create(
+            user=user,
+            email=data["email"],
+            role=data["role"],
+            student_count_band=data["student_count_band"],
+            feature_request=data["feature_request"],
+            source=data["source"],
+            consented_at=timezone.now(),
+        )
+    except IntegrityError:
+        return Response(
+            {"detail": "You are already on the waitlist."},
+            status=status.HTTP_409_CONFLICT,
+        )
+
+    return Response({"status": "ok"}, status=status.HTTP_201_CREATED)
 
