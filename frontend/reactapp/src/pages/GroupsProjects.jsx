@@ -16,17 +16,18 @@ import {
     DeleteAccountModal
 } from "../components/Modals";
 import FeedbackModal from "../components/FeedbackModal";
+import ProModal from "../components/ProModal";
 import SearchBar from "../components/SearchBar";
 
 import { useMsal } from "@azure/msal-react";
 
-const PRO_BANNER_STORAGE_KEY = "pytogether_pro_banner_state";
-const PRO_BANNER_MAX_DISMISSALS = 4;
-const PRO_BANNER_COOLDOWN_MS = 2 * 24 * 60 * 60 * 1000;
+const PRO_MODAL_STORAGE_KEY = "pytogether_pro_modal_state";
+const PRO_MODAL_MAX_DISMISSALS = 2;
+const PRO_MODAL_COOLDOWN_MS = 3 * 24 * 60 * 60 * 1000;
 
-const getProBannerState = () => {
+const getProModalState = () => {
     try {
-        const raw = localStorage.getItem(PRO_BANNER_STORAGE_KEY);
+        const raw = localStorage.getItem(PRO_MODAL_STORAGE_KEY);
         if (!raw) return { dismissals: 0, lastDismissedAt: 0 };
         const parsed = JSON.parse(raw);
         return {
@@ -38,18 +39,21 @@ const getProBannerState = () => {
     }
 };
 
-const shouldShowProBanner = () => {
+const canShowProModal = () => {
     if (localStorage.getItem("pytogether_pro_waitlist_submitted") === "true") {
         return false;
     }
-    const { dismissals, lastDismissedAt } = getProBannerState();
-    if (dismissals >= PRO_BANNER_MAX_DISMISSALS) {
+    if (sessionStorage.getItem("pytogether_pro_modal_prompted") === "true") {
         return false;
     }
-    if (!lastDismissedAt) {
-        return true;
+    const { dismissals, lastDismissedAt } = getProModalState();
+    if (dismissals >= PRO_MODAL_MAX_DISMISSALS) {
+        return false;
     }
-    return Date.now() - lastDismissedAt >= PRO_BANNER_COOLDOWN_MS;
+    if (lastDismissedAt && Date.now() - lastDismissedAt < PRO_MODAL_COOLDOWN_MS) {
+        return false;
+    }
+    return true;
 };
 
 export default function GroupsAndProjectsPage() {
@@ -84,7 +88,8 @@ export default function GroupsAndProjectsPage() {
     const [globalSearchResults, setGlobalSearchResults] = useState([]);
     const [isSearchingGlobal, setIsSearchingGlobal] = useState(false);
     const [isSearchOpen, setIsSearchOpen] = useState(false);
-    const [showProBanner, setShowProBanner] = useState(shouldShowProBanner);
+    const [showProModal, setShowProModal] = useState(false);
+    const feedbackTriggeredRef = useRef(false);
 
     const navigate = useNavigate();
     const { instance } = useMsal();
@@ -108,25 +113,19 @@ export default function GroupsAndProjectsPage() {
         };
     }, []);
 
-    useEffect(() => {
-        if (showProBanner && window.umami) {
-            window.umami.track("pro_banner_view");
-        }
-    }, [showProBanner]);
-
-    const handleDismissProBanner = () => {
-        const { dismissals } = getProBannerState();
+    const handleDismissProModal = () => {
+        const { dismissals } = getProModalState();
         const nextDismissals = dismissals + 1;
         localStorage.setItem(
-            PRO_BANNER_STORAGE_KEY,
+            PRO_MODAL_STORAGE_KEY,
             JSON.stringify({
                 dismissals: nextDismissals,
                 lastDismissedAt: Date.now(),
             })
         );
-        setShowProBanner(false);
+        setShowProModal(false);
         if (window.umami) {
-            window.umami.track("pro_banner_dismiss", { dismissals: nextDismissals });
+            window.umami.track("pro_modal_dismiss", { dismissals: nextDismissals });
         }
     };
 
@@ -161,6 +160,8 @@ export default function GroupsAndProjectsPage() {
             localStorage.removeItem("previousGroupData");
             localStorage.removeItem("pytogether_feedback_submitted");
             localStorage.removeItem("pytogether_dashboard_visits");
+            localStorage.removeItem(PRO_MODAL_STORAGE_KEY);
+            localStorage.removeItem("pytogether_pro_waitlist_submitted");
             instance.setActiveAccount(null);
             setShowDeleteAccountModal(false);
             navigate("/login");
@@ -219,12 +220,50 @@ export default function GroupsAndProjectsPage() {
         if (visits > 2 && !hasSubmitted && !hasBeenPrompted) {
             sessionStorage.setItem('pytogether_feedback_prompted', 'true');
             if (Math.random() < 0.4) {
+                feedbackTriggeredRef.current = true;
                 const timer = setTimeout(() => {
                     setShowFeedbackModal(true);
                 }, 2000);
                 return () => clearTimeout(timer);
             }
         }
+    }, []);
+
+    // Pro waitlist modal eligibility (account > 1 day old, group owner, not dismissed twice)
+    useEffect(() => {
+        if (!canShowProModal() || feedbackTriggeredRef.current) {
+            return;
+        }
+
+        let cancelled = false;
+        let timer = null;
+
+        api.get("/api/pro-waitlist/eligibility/")
+            .then((res) => {
+                if (cancelled || feedbackTriggeredRef.current) return;
+                if (res.data?.already_signed_up) {
+                    localStorage.setItem("pytogether_pro_waitlist_submitted", "true");
+                    return;
+                }
+                if (res.data?.eligible) {
+                    timer = setTimeout(() => {
+                        if (cancelled || feedbackTriggeredRef.current) return;
+                        sessionStorage.setItem("pytogether_pro_modal_prompted", "true");
+                        setShowProModal(true);
+                        if (window.umami) {
+                            window.umami.track("pro_modal_view");
+                        }
+                    }, 1200);
+                }
+            })
+            .catch((err) => {
+                console.error("Failed to check Pro eligibility:", err);
+            });
+
+        return () => {
+            cancelled = true;
+            if (timer) clearTimeout(timer);
+        };
     }, []);
 
     useEffect(() => {
@@ -546,43 +585,6 @@ export default function GroupsAndProjectsPage() {
                 </div>
             </div>
 
-            {/* Dismissible Pro Waitlist Banner */}
-            {showProBanner && (
-                <div className="relative z-30 bg-slate-900/95 border-b border-indigo-500/30 px-6 py-2.5">
-                    <div className="flex items-center justify-between gap-4">
-                        <div className="flex-1 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs sm:text-sm text-slate-200">
-                            <span className="inline-flex items-center gap-1.5 text-indigo-300 font-semibold">
-                                <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                                PyTogether Pro
-                            </span>
-                            <span className="text-slate-300">
-                                Teaching or interviewing with PyTogether? Pro is coming — synced console, permissions, file I/O + images. Only the host needs Pro. Join the waitlist for founding pricing.
-                            </span>
-                            <Link
-                                to="/pro?source=in_app_banner"
-                                onClick={() => {
-                                    if (window.umami) {
-                                        window.umami.track("pro_banner_click");
-                                    }
-                                }}
-                                className="inline-flex items-center gap-1 font-semibold text-indigo-300 hover:text-white underline underline-offset-4 transition-colors shrink-0"
-                            >
-                                Join waitlist
-                                <ArrowRight className="w-3.5 h-3.5" />
-                            </Link>
-                        </div>
-                        <button
-                            type="button"
-                            onClick={handleDismissProBanner}
-                            aria-label="Dismiss PyTogether Pro banner"
-                            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800/80 transition-colors shrink-0 cursor-pointer"
-                        >
-                            <X className="w-4 h-4" />
-                        </button>
-                    </div>
-                </div>
-            )}
-
             {/* Main Content */}
             <div className="flex-grow">
                 <MainContent
@@ -704,6 +706,11 @@ export default function GroupsAndProjectsPage() {
             <FeedbackModal
                 isOpen={showFeedbackModal}
                 onClose={() => setShowFeedbackModal(false)}
+            />
+
+            <ProModal
+                isOpen={showProModal}
+                onClose={handleDismissProModal}
             />
 
             <DeleteAccountModal
