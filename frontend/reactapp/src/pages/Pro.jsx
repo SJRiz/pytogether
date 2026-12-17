@@ -50,7 +50,15 @@ const PRO_FEATURES = [
 export default function Pro() {
   const [searchParams] = useSearchParams();
   const sourceParam = searchParams.get('source');
-  const source = ['pro_page', 'in_app_modal', 'in_app_banner', 'footer', 'nav'].includes(sourceParam)
+  const source = [
+    'pro_page',
+    'in_app_modal',
+    'in_app_banner',
+    'pro_teaser_sync',
+    'pro_teaser_permissions',
+    'footer',
+    'nav',
+  ].includes(sourceParam)
     ? sourceParam
     : 'pro_page';
 

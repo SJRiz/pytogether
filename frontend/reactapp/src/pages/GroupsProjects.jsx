@@ -17,6 +17,7 @@ import {
 } from "../components/Modals";
 import FeedbackModal from "../components/FeedbackModal";
 import ProModal from "../components/ProModal";
+import ProTeaserModal from "../components/ProTeaserModal";
 import SearchBar from "../components/SearchBar";
 
 import { useMsal } from "@azure/msal-react";
@@ -89,6 +90,9 @@ export default function GroupsAndProjectsPage() {
     const [isSearchingGlobal, setIsSearchingGlobal] = useState(false);
     const [isSearchOpen, setIsSearchOpen] = useState(false);
     const [showProModal, setShowProModal] = useState(false);
+    const [ownedGroupIds, setOwnedGroupIds] = useState([]);
+    const [proWaitlistSignedUp, setProWaitlistSignedUp] = useState(false);
+    const [showPermissionsTeaser, setShowPermissionsTeaser] = useState(false);
     const feedbackTriggeredRef = useRef(false);
 
     const navigate = useNavigate();
@@ -229,23 +233,23 @@ export default function GroupsAndProjectsPage() {
         }
     }, []);
 
-    // Pro waitlist modal eligibility (account > 1 day old, group owner, not dismissed twice)
+    // Pro waitlist modal & group ownership check
     useEffect(() => {
-        if (!canShowProModal() || feedbackTriggeredRef.current) {
-            return;
-        }
-
         let cancelled = false;
         let timer = null;
+        const canPromptModal = canShowProModal() && !feedbackTriggeredRef.current;
 
         api.get("/api/pro-waitlist/eligibility/")
             .then((res) => {
-                if (cancelled || feedbackTriggeredRef.current) return;
-                if (res.data?.already_signed_up) {
+                if (cancelled) return;
+                setOwnedGroupIds(Array.isArray(res.data?.owned_group_ids) ? res.data.owned_group_ids : []);
+                const signedUp = Boolean(res.data?.already_signed_up);
+                setProWaitlistSignedUp(signedUp);
+                if (signedUp) {
                     localStorage.setItem("pytogether_pro_waitlist_submitted", "true");
                     return;
                 }
-                if (res.data?.eligible) {
+                if (canPromptModal && !feedbackTriggeredRef.current && res.data?.eligible) {
                     timer = setTimeout(() => {
                         if (cancelled || feedbackTriggeredRef.current) return;
                         sessionStorage.setItem("pytogether_pro_modal_prompted", "true");
@@ -265,6 +269,16 @@ export default function GroupsAndProjectsPage() {
             if (timer) clearTimeout(timer);
         };
     }, []);
+
+    const handleOpenPermissionsTeaser = () => {
+        if (window.umami) {
+            window.umami.track("pro_teaser_click", {
+                feature: "permissions",
+                location: "groups_page",
+            });
+        }
+        setShowPermissionsTeaser(true);
+    };
 
     useEffect(() => {
         if (selectedGroup) {
@@ -606,6 +620,8 @@ export default function GroupsAndProjectsPage() {
                     setShowEditProjectModal={setShowEditProjectModal}
                     setShowCreateProjectModal={setShowCreateProjectModal}
                     openProject={openProject}
+                    ownedGroupIds={ownedGroupIds}
+                    onOpenPermissionsTeaser={handleOpenPermissionsTeaser}
                 />
             </div>
 
@@ -711,6 +727,13 @@ export default function GroupsAndProjectsPage() {
             <ProModal
                 isOpen={showProModal}
                 onClose={handleDismissProModal}
+            />
+
+            <ProTeaserModal
+                feature="permissions"
+                isOpen={showPermissionsTeaser}
+                onClose={() => setShowPermissionsTeaser(false)}
+                alreadySignedUp={proWaitlistSignedUp}
             />
 
             <DeleteAccountModal

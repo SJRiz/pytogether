@@ -4,7 +4,7 @@ import { jwtDecode } from "jwt-decode";
 import { saveAs } from 'file-saver';
 import { jsPDF } from "jspdf";
 import { Document, Packer, Paragraph, TextRun } from 'docx';
-import { Send, Check, X, Edit2, Pencil, Highlighter, Eraser, Eye, EyeOff, Trash2, Phone, PhoneOff, Mic, MicOff, Wifi, Share2, RotateCcw, RotateCw } from "lucide-react";
+import { Send, Check, X, Edit2, Pencil, Highlighter, Eraser, Eye, EyeOff, Trash2, Phone, PhoneOff, Mic, MicOff, Wifi, Share2, RotateCcw, RotateCw, Shield, RefreshCw } from "lucide-react";
 import Anser from "anser";
 
 // CodeMirror
@@ -28,6 +28,7 @@ import CodeLayout from "../components/CodeLayout";
 import DisplayPane from "../components/DisplayPane";
 import { getDisplayTitle } from "../utils/displayHelpers";
 import { ShareModal } from "../components/Modals/ShareModal";
+import ProTeaserModal from "../components/ProTeaserModal";
 import { usePyRunner } from "../hooks/usePyRunner";
 import { useVoiceChat } from "../hooks/useVoiceChat";
 import { useSharedCanvas } from "../hooks/useSharedCanvas";
@@ -104,6 +105,9 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
   const [docRevision, setDocRevision] = useState(0);
   const [pendingDeletion, setPendingDeletion] = useState(null);
   const [showTimestamps, setShowTimestamps] = useState(() => localStorage.getItem('consoleShowTimestamps') !== 'false');
+  const [isGroupOwner, setIsGroupOwner] = useState(false);
+  const [proWaitlistSignedUp, setProWaitlistSignedUp] = useState(false);
+  const [proTeaserFeature, setProTeaserFeature] = useState(null);
 
   useEffect(() => {
     localStorage.setItem('consoleShowTimestamps', String(showTimestamps));
@@ -246,6 +250,34 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       fetchName();
     }
   }, [groupId, projectId, location.state]);
+
+  useEffect(() => {
+    if (!groupId) return;
+    let cancelled = false;
+    api.get(`/api/pro-waitlist/eligibility/?group_id=${encodeURIComponent(groupId)}`)
+      .then((res) => {
+        if (cancelled) return;
+        setIsGroupOwner(Boolean(res.data?.is_group_owner));
+        const signedUp = Boolean(res.data?.already_signed_up);
+        setProWaitlistSignedUp(signedUp);
+        if (signedUp) {
+          localStorage.setItem('pytogether_pro_waitlist_submitted', 'true');
+        }
+      })
+      .catch(() => {
+        // Non-fatal: keep Pro teaser controls hidden if check fails
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [groupId]);
+
+  const handleOpenProTeaser = (feature) => {
+    if (window.umami) {
+      window.umami.track('pro_teaser_click', { feature });
+    }
+    setProTeaserFeature(feature);
+  };
 
   // Update browser title to match project name
   useEffect(() => {
@@ -1340,6 +1372,20 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         <Share2 className="h-3.5 w-3.5" />
         <span className="text-xs font-medium hidden sm:inline">Share</span>
       </button>
+      {isGroupOwner && (
+        <button
+          type="button"
+          onClick={() => handleOpenProTeaser('permissions')}
+          className="px-2 py-1 ml-1 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-200 rounded-md transition-colors flex items-center gap-1.5 cursor-pointer"
+          title="Permissions (Pro)"
+        >
+          <Shield className="h-3.5 w-3.5 text-indigo-300" />
+          <span className="text-xs font-medium hidden sm:inline">Permissions</span>
+          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide bg-indigo-500/30 text-indigo-200 leading-none">
+            Pro
+          </span>
+        </button>
+      )}
     </>
   );
 
@@ -1598,6 +1644,21 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     </div>
   );
 
+  const consoleProSlot = isGroupOwner ? (
+    <button
+      type="button"
+      onClick={() => handleOpenProTeaser('sync')}
+      className="mr-1.5 px-2 py-0.5 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-200 rounded transition-colors flex items-center gap-1.5 cursor-pointer"
+      title="Sync Console (Pro)"
+    >
+      <RefreshCw className="h-3 w-3 text-indigo-300" />
+      <span className="text-xs font-medium">Sync</span>
+      <span className="px-1 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide bg-indigo-500/30 text-indigo-200 leading-none">
+        Pro
+      </span>
+    </button>
+  ) : null;
+
   return (
     <>
       {sizeWarningToast}
@@ -1605,6 +1666,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         headerContent={headerSlot}
         editorContent={editorSlot}
         consoleContent={consoleSlot}
+        consoleProControl={consoleProSlot}
         onClearConsole={runner.clearConsole}
         showTimestamps={showTimestamps}
         onToggleTimestamps={() => setShowTimestamps(s => !s)}
@@ -1652,6 +1714,13 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         onClose={() => setShowShareModal(false)}
         project={{ id: projectId }}
         group={{ id: groupId }}
+      />
+
+      <ProTeaserModal
+        feature={proTeaserFeature}
+        isOpen={Boolean(proTeaserFeature)}
+        onClose={() => setProTeaserFeature(null)}
+        alreadySignedUp={proWaitlistSignedUp}
       />
 
       {pendingDeletion && (
