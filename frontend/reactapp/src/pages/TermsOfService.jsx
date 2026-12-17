@@ -12,7 +12,7 @@ const TermsOfService = () => {
                 <FileText className="h-8 w-8 text-blue-500" />
                 Terms of Service
             </h1>
-            <p className="text-gray-500">Last Updated: December 2025</p>
+            <p className="text-gray-500">Last Updated: December 14, 2026</p>
         </div>
         
         {/* Content */}
@@ -28,7 +28,7 @@ const TermsOfService = () => {
           <section>
             <h2 className="text-xl font-semibold text-white mb-3">2. Description of Service</h2>
             <p>
-              PyTogether is a web-based collaborative Integrated Development Environment (IDE) that allows users to write, execute, and share Python code in real-time. The Service is provided primarily for educational, demonstration, and portfolio purposes.
+              PyTogether is a web-based collaborative Integrated Development Environment (IDE) that allows users to write, execute, and share Python code in real-time. Core features are free; optional paid plans (such as PyTogether Pro) may be offered under additional terms presented at purchase.
             </p>
           </section>
 
@@ -38,6 +38,7 @@ const TermsOfService = () => {
               To access certain features of the Service, you may be required to create an account. You are responsible for:
             </p>
             <ul className="list-disc pl-5 space-y-2 text-gray-400">
+              <li>You must be at least 16 years old to create an account, or have verifiable parental consent where your local law requires it. If you invite students or other participants into a session, you are responsible for having any consent required for their participation.</li>
               <li>Maintaining the confidentiality of your account and password.</li>
               <li>All activities that occur under your account.</li>
               <li>Notifying us immediately of any breach of security or unauthorized use of your account.</li>
@@ -99,6 +100,9 @@ const TermsOfService = () => {
             </h2>
             <p>
               These Terms shall be governed and construed in accordance with the laws of the Province of <strong>Ontario, Canada</strong>, without regard to its conflict of law provisions.
+            </p>
+            <p className="mt-2">
+              If you are a consumer in the European Union, nothing in these Terms removes mandatory consumer-protection rights you have under the law of your country of residence.
             </p>
           </section>
 
