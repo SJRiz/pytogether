@@ -340,17 +340,31 @@ def pro_waitlist(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def pro_waitlist_eligibility(request):
-    """Return whether the authenticated user should see the Pro waitlist modal."""
+    """Return whether the authenticated user should see the Pro waitlist modal or IDE teasers."""
     already_signed_up = ProWaitlistSignup.objects.filter(
         Q(user=request.user) | Q(email=request.user.email.lower())
     ).exists()
+
+    owned_group_ids = list(Group.objects.filter(owner=request.user).values_list("id", flat=True))
+    group_id = request.query_params.get("group_id")
+    if group_id is not None:
+        is_group_owner = str(group_id).isdigit() and int(group_id) in owned_group_ids
+    else:
+        is_group_owner = len(owned_group_ids) > 0
+
     if already_signed_up:
-        return Response({"eligible": False, "already_signed_up": True})
+        return Response({
+            "eligible": False,
+            "already_signed_up": True,
+            "is_group_owner": is_group_owner,
+            "owned_group_ids": owned_group_ids,
+        })
 
     account_older_than_day = (timezone.now() - request.user.date_joined) > timedelta(days=1)
-    owns_group = Group.objects.filter(owner=request.user).exists()
     return Response({
-        "eligible": account_older_than_day and owns_group,
+        "eligible": account_older_than_day and is_group_owner,
         "already_signed_up": False,
+        "is_group_owner": is_group_owner,
+        "owned_group_ids": owned_group_ids,
     })
 

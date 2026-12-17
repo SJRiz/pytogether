@@ -19,7 +19,9 @@ export const MainContent = ({
   loadingProjects,
   setShowEditProjectModal,
   setShowCreateProjectModal,
-  openProject
+  openProject,
+  ownedGroupIds = [],
+  onOpenPermissionsTeaser
 }) => {
   const handleSelectGroup = (group) => {
     setSelectedGroup(group);
@@ -87,6 +89,8 @@ export const MainContent = ({
         onCreateProject={() => setShowCreateProjectModal(true)}
         groups={groups}
         onSelectGroup={handleSelectGroup}
+        isGroupOwner={Boolean(selectedGroup && ownedGroupIds.includes(selectedGroup.id))}
+        onOpenPermissionsTeaser={onOpenPermissionsTeaser}
       />
     </div>
   );

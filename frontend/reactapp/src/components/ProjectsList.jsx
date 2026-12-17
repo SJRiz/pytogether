@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { FolderPlus, Edit2, Trash2, Folder, ArrowRight, History, Users, X, Search, AlertCircle } from "lucide-react";
+import { FolderPlus, Edit2, Trash2, Folder, ArrowRight, History, Users, X, Search, AlertCircle, Shield } from "lucide-react";
 import api from "../../axiosConfig";
 import SearchBar from "./SearchBar";
 
@@ -96,7 +96,9 @@ export const ProjectsList = ({
   onOpenProject,
   onCreateProject,
   groups,
-  onSelectGroup
+  onSelectGroup,
+  isGroupOwner = false,
+  onOpenPermissionsTeaser
 }) => {
   const navigate = useNavigate();
   const [lastSession, setLastSession] = useState(null);
@@ -347,6 +349,20 @@ export const ProjectsList = ({
                 onEscape={() => setSearchQuery("")}
               />
             </div>
+            {isGroupOwner && onOpenPermissionsTeaser && (
+              <button
+                type="button"
+                onClick={onOpenPermissionsTeaser}
+                className="flex items-center justify-center gap-2 px-3.5 py-2 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-200 rounded-xl transition-colors font-medium whitespace-nowrap w-full sm:w-auto cursor-pointer"
+                title="Permissions (Pro)"
+              >
+                <Shield className="h-4 w-4 text-indigo-300" />
+                <span className="text-sm">Permissions</span>
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide bg-indigo-500/30 text-indigo-200 leading-none">
+                  Pro
+                </span>
+              </button>
+            )}
             <button
               onClick={onCreateProject}
               className="flex items-center justify-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-xl hover:bg-blue-500 transition-all duration-200 shadow-lg shadow-blue-500/20 hover:shadow-blue-500/30 font-medium whitespace-nowrap w-full sm:w-auto"

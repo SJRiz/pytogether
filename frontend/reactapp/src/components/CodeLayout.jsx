@@ -39,7 +39,8 @@ export default function CodeLayout({
 
   // Custom logic
   onClearPlot,
-  displayTitle = "Plot"
+  displayTitle = "Plot",
+  consoleProControl = null,
 }) {
   const [consoleWidth, setConsoleWidth] = useState(384);
   const [bottomPaneHeight, setBottomPaneHeight] = useState(400);
@@ -430,6 +431,7 @@ export default function CodeLayout({
                 {inputContent && <span className="text-xs text-blue-400 animate-pulse">Waiting...</span>}
               </div>
               <div className="flex items-center">
+                {consoleProControl}
                 {onToggleTimestamps && (
                   <button
                     onClick={onToggleTimestamps}

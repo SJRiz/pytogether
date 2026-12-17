@@ -66,6 +66,8 @@ class ProWaitlistSignup(models.Model):
         ("pro_page", "Pro page"),
         ("in_app_modal", "In-app modal"),
         ("in_app_banner", "In-app banner"),
+        ("pro_teaser_sync", "IDE Sync teaser"),
+        ("pro_teaser_permissions", "IDE Permissions teaser"),
         ("footer", "Footer"),
         ("nav", "Navbar"),
     ]
