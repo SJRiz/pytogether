@@ -1,5 +1,11 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import * as Y from 'yjs';
+import {
+  roundPoint,
+  appendDecimatedPoint,
+  finalizeDecimatedPoints,
+  prepareStrokeForCommit,
+} from "../utils/strokeOptimization.js";
 
 export const LIVE_STROKE_INTERVAL_MS = 50;
 const HIGHLIGHT_COLOR = 'rgba(255, 255, 0, 0.15)';
@@ -110,6 +116,7 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
   const drawingUndoManagerRef = useRef(null);
   const isDrawingRef = useRef(false);
   const currentPathRef = useRef([]);
+  const lastRawDocPointRef = useRef(null);
   const lastDrawPointRef = useRef(null);
   const flushIntervalRef = useRef(null);
 
@@ -183,6 +190,7 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
       if (isDrawingRef.current) {
         isDrawingRef.current = false;
         currentPathRef.current = [];
+        lastRawDocPointRef.current = null;
         lastDrawPointRef.current = null;
         if (flushIntervalRef.current) {
           clearInterval(flushIntervalRef.current);
@@ -197,6 +205,7 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
     if (isDrawingRef.current) {
       isDrawingRef.current = false;
       currentPathRef.current = [];
+      lastRawDocPointRef.current = null;
       lastDrawPointRef.current = null;
       clearLiveStroke();
       redrawAllRef.current();
@@ -208,6 +217,7 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
     return () => {
       isDrawingRef.current = false;
       currentPathRef.current = [];
+      lastRawDocPointRef.current = null;
       lastDrawPointRef.current = null;
       clearLiveStroke();
     };
@@ -299,7 +309,9 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
 
     isDrawingRef.current = true;
     const { x, y, docX, docY } = getCoords(e);
-    currentPathRef.current = [{ x: docX, y: docY }];
+    const startPoint = roundPoint(docX, docY);
+    currentPathRef.current = [startPoint];
+    lastRawDocPointRef.current = startPoint;
     lastDrawPointRef.current = { x, y };
 
     const activeMode = drawingMode;
@@ -341,7 +353,8 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
   const draw = (e) => {
     if (!isDrawingRef.current) return;
     const { x, y, docX, docY } = getCoords(e);
-    currentPathRef.current.push({ x: docX, y: docY });
+    lastRawDocPointRef.current = roundPoint(docX, docY);
+    appendDecimatedPoint(currentPathRef.current, docX, docY);
 
     const ctx = ctxRef.current;
     if (!ctx) return;
@@ -367,23 +380,35 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
 
     clearLiveStroke();
 
-    const points = currentPathRef.current;
+    const points = finalizeDecimatedPoints(currentPathRef.current, lastRawDocPointRef.current);
     currentPathRef.current = [];
+    lastRawDocPointRef.current = null;
     lastDrawPointRef.current = null;
 
-    if (points.length < 2) return;
+    if (points.length < 2) {
+      redrawAllRef.current();
+      return;
+    }
 
     let width = 2;
     let color = drawColor;
     if (drawingMode === 'erase') width = 20;
     if (drawingMode === 'highlight') { width = 20; color = HIGHLIGHT_COLOR; }
 
-    const newPath = { type: drawingMode, color, width, points };
     const ydrawings = ydrawingsRef.current;
-    if (ydrawings) {
-      // Push final completed path once (tracked by undo manager)
-      ydrawings.push([newPath]);
+    const existingDrawings = ydrawings ? ydrawings.toArray() : drawings;
+    const pathsToPush = prepareStrokeForCommit(
+      { type: drawingMode, color, width, points },
+      existingDrawings
+    );
+
+    if (ydrawings && pathsToPush.length > 0) {
+      // Push final simplified stroke (or split chunks) in one transaction so undo removes it in one step
+      ydrawings.push(pathsToPush);
       drawingUndoManagerRef.current?.stopCapturing();
+    } else {
+      // Clear local in-progress preview (e.g. discarded no-op erase stroke) without touching the YDoc
+      redrawAllRef.current();
     }
   };
 
