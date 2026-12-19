@@ -11,10 +11,7 @@ export function roundPoint(x, y) {
   };
 }
 
-/**
- * Append a rounded document-space point only if it is at least `minDist` pixels
- * away from the last recorded point.
- */
+// Skip points closer than minDist px to reduce capture noise
 export function appendDecimatedPoint(points, x, y, minDist = MIN_POINT_DISTANCE_PX) {
   const rounded = roundPoint(x, y);
   if (points.length === 0) {
@@ -31,10 +28,7 @@ export function appendDecimatedPoint(points, x, y, minDist = MIN_POINT_DISTANCE_
   return false;
 }
 
-/**
- * Ensure the exact final rounded point is present when ending a stroke,
- * even if it was closer than MIN_POINT_DISTANCE_PX to the last decimated point.
- */
+// Keep the exact final point on mouse-up even if it was under minDist
 export function finalizeDecimatedPoints(points, finalPoint) {
   if (!Array.isArray(points)) return [];
   if (!finalPoint) return points.slice();
@@ -108,10 +102,7 @@ export function segmentToSegmentDistanceSq(a1, a2, b1, b2) {
   );
 }
 
-/**
- * Iterative Ramer-Douglas-Peucker polyline simplification.
- * Preserves first and last points exactly and never simplifies a >=2-point path below 2 points.
- */
+// Iterative Ramer-Douglas-Peucker simplification (avoids call stack issues on long strokes)
 export function simplifyRDP(points, epsilon = RDP_EPSILON_PX) {
   if (!Array.isArray(points) || points.length <= 2) {
     return Array.isArray(points) ? points.slice() : [];
@@ -167,11 +158,7 @@ function computePathBBox(points) {
   return { minX, minY, maxX, maxY };
 }
 
-/**
- * Check whether an erase stroke touches any existing final non-erase drawing,
- * accounting for stroke widths: segment distance <= (eraseWidth + drawingWidth) / 2.
- * Ignores legacy `_liveId` partials and prior `erase` strokes.
- */
+// Check if an erase path touches any existing non-erase drawing (accounting for stroke widths)
 export function eraseIntersectsDrawings(eraseStroke, existingDrawings) {
   if (!eraseStroke || !Array.isArray(eraseStroke.points) || eraseStroke.points.length < 2) {
     return false;
@@ -243,10 +230,7 @@ export function eraseIntersectsDrawings(eraseStroke, existingDrawings) {
   return false;
 }
 
-/**
- * Split a long point array into consecutive chunks of at most `maxPoints` points,
- * sharing each boundary point so canvas rendering has no gap.
- */
+// Split long paths into <= maxPoints chunks, sharing boundary points so there's no gap
 export function splitStrokePoints(points, maxPoints = MAX_STROKE_POINTS) {
   if (!Array.isArray(points) || points.length === 0) return [];
   if (points.length <= maxPoints) return [points];
@@ -319,10 +303,7 @@ function segmentRectInterval(a, vx, vy, c, d, radius) {
   return clipLinearConstraint(afterS[0], afterS[1], h0, hv, -radius, radius);
 }
 
-/**
- * Exact parameter interval [tMin, tMax] in [0, 1] where segment a->b lies within
- * `radius` of segment c->d (convex capsule = Disk(c) U Disk(d) U Rect(c, d)).
- */
+// Parameter interval [tMin, tMax] in [0, 1] where segment a->b is within radius of segment c->d
 export function segmentCapsuleInterval(a, b, c, d, radius) {
   const vx = b.x - a.x;
   const vy = b.y - a.y;
@@ -399,13 +380,7 @@ function pushUniquePoint(arr, pt) {
   }
 }
 
-/**
- * Geometrically subtract an erase stroke's swept capsules from a single non-erase stroke.
- * Returns:
- *   - null if the stroke was untouched (do not modify in Y.Array)
- *   - [] if the stroke was completely erased (delete from Y.Array)
- *   - Array<stroke> (1+ surviving sub-strokes) if partially erased (replace in Y.Array)
- */
+// Cut an erase stroke out of a single drawing. Returns null if untouched, [] if fully erased, or surviving pieces.
 export function subtractEraseFromStroke(drawing, eraseStroke, {
   maxPoints = MAX_STROKE_POINTS,
 } = {}) {
@@ -428,7 +403,7 @@ export function subtractEraseFromStroke(drawing, eraseStroke, {
     return null;
   }
 
-  // Precompute per-eraser-segment bboxes so inner loop skips distant segments cheaply
+  // Filter to eraser segments whose bbox overlaps this drawing
   const eraseSegs = [];
   for (let j = 0; j < erasePts.length - 1; j++) {
     const c = erasePts[j];
@@ -506,7 +481,7 @@ export function subtractEraseFromStroke(drawing, eraseStroke, {
 
   if (!touched) return null;
 
-  // If rounding left the stroke identical to the original, treat as untouched
+  // Skip if rounding left the points unchanged
   if (pieces.length === 1 && pointsEqual(pieces[0], drawPts)) {
     return null;
   }
@@ -526,13 +501,7 @@ export function subtractEraseFromStroke(drawing, eraseStroke, {
   return out;
 }
 
-/**
- * Compute minimal Y.Array mutations for applying an erase stroke by cutting/deleting
- * touched non-erase strokes instead of appending an erase path.
- * Returns an array of `{ index, replacements }` sorted descending by `index`,
- * safe to apply directly inside one `ydoc.transact` without index shifting.
- * Also drops leading orphaned legacy `erase` strokes when no non-erase stroke precedes them.
- */
+// Build descending-index Y.Array mutations for an erase stroke so deletes/inserts don't shift indices
 export function computeEraseMutations(eraseStroke, existingDrawings, {
   epsilon = RDP_EPSILON_PX,
   maxPoints = MAX_STROKE_POINTS,
@@ -561,7 +530,7 @@ export function computeEraseMutations(eraseStroke, existingDrawings, {
 
   if (!anyChanged) return [];
 
-  // Clean up any leading legacy `type === 'erase'` strokes that now have zero ink before them
+  // Drop any leading legacy erase strokes that have no ink left before them
   for (let i = 0; i < existingDrawings.length; i++) {
     const item = existingDrawings[i];
     if (mutationByIndex.has(i)) {
@@ -581,13 +550,7 @@ export function computeEraseMutations(eraseStroke, existingDrawings, {
     .map(([index, replacements]) => ({ index, replacements }));
 }
 
-/**
- * Full commit pipeline run on mouse-up for draw, highlight, and erase strokes:
- * 1. Simplify with iterative RDP (1.5px)
- * 2. Discard strokes with < 2 points
- * 3. For erase strokes, discard if the simplified path does not touch any existing non-erase drawing
- * 4. Split strokes exceeding MAX_STROKE_POINTS into boundary-sharing chunks
- */
+// Simplify, filter no-op erases, and split oversized strokes before pushing to Y.Array
 export function prepareStrokeForCommit(stroke, existingDrawings, {
   epsilon = RDP_EPSILON_PX,
   maxPoints = MAX_STROKE_POINTS,

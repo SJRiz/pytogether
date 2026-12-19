@@ -14,15 +14,7 @@ from utils.daily_logger import get_and_log_daily_stats, get_today, record_system
 
 
 def _persist_and_maybe_compact(project_id, allow_compact=True):
-    """Persist text to Postgres, attempt empty-room compaction, and clear dirty accurately.
-
-    - When persist succeeds and compaction runs on the same saved content, clear dirty
-      against the compacted bytes so the project does not linger dirty for an extra cycle.
-    - When persist is skipped because the Redis state already exceeds the 70 KB cap,
-      attempt empty-room compaction first and immediately persist the rescued text in
-      the same job.
-    - Never clear dirty when text was not saved.
-    """
+    """Persist text to DB, compact if the room is empty, and clear dirty when saved."""
     before_bytes = SYNC_REDIS.get(ydoc_key(project_id))
     persisted = persist_ydoc_to_db(project_id)
 
@@ -36,13 +28,12 @@ def _persist_and_maybe_compact(project_id, allow_compact=True):
         clear_dirty_if_unchanged(project_id, before_bytes)
         return True
 
-    # Missing or deleted project (cleaned up by persist_ydoc_to_db): safe to drop dirty marker
+    # Project missing or deleted in DB
     if not SYNC_REDIS.exists(ydoc_key(project_id)):
         clear_dirty_if_unchanged(project_id, before_bytes)
         return False
 
-    # Over-cap rescue: state > 70 KB caused persist_ydoc_to_db to skip. If empty-room
-    # compaction shrinks it back under cap, persist the rescued text right away.
+    # If persist skipped due to the 70 KB cap, try compacting first and saving right away
     if allow_compact and SYNC_REDIS.hlen(active_set_key(project_id)) == 0:
         compacted = compact_ydoc_if_empty(project_id)
         if compacted:

@@ -22,10 +22,10 @@ SYNC_REDIS = redis.from_url(REDIS_URL)
 ACTIVE_PROJECTS_SET = "projects:active"     # set of all active projects (projects with at least one active editor)
 DIRTY_PROJECTS_SET = "projects:dirty"       # set of all projects that have been edited after the autosave
 YDOC_TTL_SECONDS = 86400
-COMPACT_EMPTY_MIN_BYTES = 16 * 1024         # minimum encoded YDoc size before room-empty compaction triggers
-COMPACT_MAX_CANDIDATE_NUM = 2               # candidate must be <= 2/3 of current state size ...
+COMPACT_EMPTY_MIN_BYTES = 16 * 1024         # min encoded size before empty-room compaction runs
+COMPACT_MAX_CANDIDATE_NUM = 2               # compact if candidate <= 2/3 of current size
 COMPACT_MAX_CANDIDATE_DEN = 3
-COMPACT_MIN_SAVINGS_BYTES = 8 * 1024        # ... OR save at least 8 KB
+COMPACT_MIN_SAVINGS_BYTES = 8 * 1024        # or if it saves at least 8 KB
 
 # Atomically clear dirty marker only if Redis doc bytes didn't change mid-persist
 CLEAR_DIRTY_IF_UNCHANGED_LUA = """
@@ -36,9 +36,8 @@ end
 return 0
 """
 
-# Atomically swap compacted state+SV+epoch(+optional saved_hash) only if room is
-# still empty and YDoc bytes did not change since extraction.
-# Returns: 1 = swapped, 0 = room non-empty (joiner arrived), -1 = state changed.
+# Swap compacted state+SV+epoch (and optional saved_hash) only if room is still empty and state didn't change
+# Returns 1 = swapped, 0 = someone joined, -1 = state changed
 COMPACT_SWAP_IF_EMPTY_AND_UNCHANGED_LUA = """
 if redis.call('HLEN', KEYS[5]) ~= 0 then
     return 0
@@ -267,11 +266,7 @@ def _refresh_ydoc_ttls(project_id, epoch_str=""):
 
 
 def extract_ydoc_content(bytes_val):
-    """Extract current plain text and final drawings (stripping legacy _liveId partials).
-
-    Uses y_py get_text()/get_array(), which leak Rust YDoc memory in y-py 0.6.2,
-    so this must only run in the recycled Celery worker — never in Daphne.
-    """
+    """Extract current text and final drawings (Celery only; y_py get_text/get_array leak memory)."""
     ydoc = YDoc()
     apply_update(ydoc, bytes_val)
     text = str(ydoc.get_text("codetext"))
@@ -290,11 +285,7 @@ def is_compaction_worthwhile(
     max_ratio_den=COMPACT_MAX_CANDIDATE_DEN,
     min_savings_bytes=COMPACT_MIN_SAVINGS_BYTES,
 ):
-    """Decide from actual candidate bytes whether compaction saves enough to swap epochs.
-
-    Drawings encode far more compactly in CRDT binary than as JSON, so deciding from
-    actual candidate bytes avoids misjudging drawing-heavy projects.
-    """
+    """Check actual candidate bytes (drawings pack much smaller in CRDT binary than JSON)."""
     if new_bytes_len >= old_bytes_len:
         return False
     if max_ratio_num is not None and (new_bytes_len * max_ratio_den <= old_bytes_len * max_ratio_num):
@@ -303,10 +294,7 @@ def is_compaction_worthwhile(
 
 
 def build_compacted_ydoc(text, drawings):
-    """Build a fresh history-free YDoc containing only current text and final drawings.
-
-    Must only run in the recycled Celery worker (calls y_py get_text()/get_array()).
-    """
+    """Build a fresh history-free YDoc with current text and final drawings (Celery only)."""
     fresh = YDoc()
     if text or drawings:
         with fresh.begin_transaction() as txn:
@@ -318,7 +306,7 @@ def build_compacted_ydoc(text, drawings):
 
 
 def verify_compacted_ydoc(new_bytes, expected_text, expected_drawings, old_bytes_len):
-    """Verify compacted YDoc matches visible content exactly and actually shrank."""
+    """Verify compacted state shrank and matches extracted text and drawings exactly."""
     if not new_bytes or len(new_bytes) >= old_bytes_len:
         new_len = len(new_bytes) if new_bytes else 0
         return False, f"fresh state is not smaller ({new_len} >= {old_bytes_len})"
@@ -349,7 +337,7 @@ def build_and_verify_compacted_ydoc(
     max_ratio_den=COMPACT_MAX_CANDIDATE_DEN,
     min_savings_bytes=COMPACT_MIN_SAVINGS_BYTES,
 ):
-    """Evaluate thresholds from actual candidate bytes, rebuild fresh YDoc, and verify losslessly."""
+    """Build a compacted candidate if thresholds pass and verify it before returning."""
     old_bytes_len = len(bytes_val)
     if old_bytes_len <= min_bytes:
         return {"status": "below_threshold"}
@@ -386,15 +374,7 @@ def build_and_verify_compacted_ydoc(
 
 
 def compact_ydoc_if_empty(project_id):
-    """Compact an empty room's bloated Redis YDoc under the per-project edit lock.
-
-    Runs only in recycled Celery workers. Safe against concurrent joiners: re-checks
-    HLEN == 0 inside the lock and again atomically in Redis Lua at commit time alongside
-    a compare-and-swap on the doc bytes so a client connecting via lock-free MGET can
-    never observe a mixed lineage or edit against an obsolete epoch.
-
-    Returns a summary dict (truthy) on swap, or None if skipped/aborted.
-    """
+    """Compact an empty room's bloated Redis YDoc under the edit lock (Celery only)."""
     if SYNC_REDIS.hlen(active_set_key(project_id)) != 0:
         return None
 

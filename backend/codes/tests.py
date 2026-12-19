@@ -683,8 +683,7 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
         include_live_partials=False,
         churn_rounds=1400,
     ):
-        """Generate a realistic history-heavy YDoc (>16KB, >2x visible) via interleaved
-        two-client text edit churn + drawing partial churn (with default YDoc gc=True)."""
+        """Build a >16KB history-heavy YDoc via interleaved two-client edits and drawing churn."""
         server = Y.YDoc(client_id=1)
         c1 = Y.YDoc(client_id=100)
         c2 = Y.YDoc(client_id=200)
@@ -695,7 +694,7 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
         Y.apply_update(server, init_upd)
         Y.apply_update(c2, init_upd)
 
-        # Interleaved insert/delete cycles between two clients cannot be collapsed by Yjs GC
+        # Interleaved edits from two clients prevent Yjs GC from merging tombstones
         insert_pos = min(3, len(final_text))
         for _ in range(churn_rounds):
             sv1 = Y.encode_state_vector(c1)
@@ -713,7 +712,7 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
             Y.apply_update(c1, u2)
             Y.apply_update(server, u2)
 
-        # Drawing partial delete+push churn (historical live-stroke pattern)
+        # Drawing partial churn
         for j in range(10):
             sv1 = Y.encode_state_vector(c1)
             with c1.begin_transaction() as txn:
@@ -778,13 +777,11 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
         self.assertLess(len(new_bytes), 512)
         self.assertNotEqual(new_epoch, "epoch-old")
 
-        # Decoded state matches exact text and cached SV matches fresh doc
         check_doc = Y.YDoc()
         Y.apply_update(check_doc, new_bytes)
         self.assertEqual(str(check_doc.get_text("codetext")), expected_text)
         self.assertEqual(new_sv, Y.encode_state_vector(check_doc))
 
-        # 24h TTL preserved on compacted keys
         for key in (
             ydoc_key(self.project.id),
             ydoc_sv_key(self.project.id),
@@ -792,7 +789,6 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
         ):
             self.assertEqual(self.fake_redis.ttls.get(key), YDOC_TTL_SECONDS)
 
-        # One structured metric log line with project id, old/new bytes, text bytes, drawings count
         self.assertTrue(any(
             f"project={self.project.id}" in line
             and f"old_bytes={len(raw)}" in line
@@ -802,7 +798,7 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
             for line in cm.output
         ))
 
-        # Second compaction run is a no-op with epoch unchanged (idempotent)
+        # Second run should be a no-op
         with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
             second = redis_helpers.compact_ydoc_if_empty(self.project.id)
         self.assertFalse(second)
@@ -852,7 +848,7 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
     def test_below_threshold_docs_untouched_and_epoch_unchanged(self):
         from utils import redis_helpers
 
-        # Case 1: <= 16KB even with churn -> untouched
+        # Small doc (<= 16KB)
         small_doc = Y.YDoc(client_id=7)
         with small_doc.begin_transaction() as txn:
             small_doc.get_text("codetext").extend(txn, "x = 1\n")
@@ -866,7 +862,7 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
         self.assertEqual(self.fake_redis.get(ydoc_key(self.project.id)), small_bytes)
         self.assertEqual(self.fake_redis.get(ydoc_epoch_key(self.project.id)), b"epoch-small")
 
-        # Case 2: > 16KB but legitimately large visible content (<= 2x bloat) -> untouched
+        # Large clean doc (> 16KB, no bloat)
         large_text = "a" * (20 * 1024)
         large_doc = Y.YDoc(client_id=8)
         with large_doc.begin_transaction() as txn:
@@ -889,14 +885,12 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
         raw, sv = self._build_bloated_doc(final_text="base = 1\n")
         self._seed_redis(raw, sv, epoch="epoch-pre-join")
 
-        # Simulate a client joining MID-COMPACTION (after initial HLEN==0 check inside lock,
-        # while compaction is extracting/rebuilding): connect() runs HINCRBY and lock-free MGET.
+        # Simulate a client joining mid-compaction via HINCRBY + MGET
         real_build = redis_helpers.build_and_verify_compacted_ydoc
         joiner_bundle = {}
 
         def build_while_joiner_connects(*args, **kwargs):
             res = real_build(*args, **kwargs)
-            # Joiner marks presence in project_active and reads bundle via MGET
             self.fake_redis.hashes[active_set_key(self.project.id)] = {str(self.user.pk): 1}
             consumer = YjsCodeConsumer()
             consumer.project_id = self.project.id
@@ -908,7 +902,7 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
              patch.object(redis_helpers, "build_and_verify_compacted_ydoc", side_effect=build_while_joiner_connects):
             compacted = redis_helpers.compact_ydoc_if_empty(self.project.id)
 
-        # Atomic Lua swap saw HLEN != 0 and aborted cleanly — old lineage stays intact
+        # Lua swap should abort since someone joined
         self.assertFalse(compacted)
         got_bytes, got_sv, got_epoch = joiner_bundle["trio"]
         self.assertEqual(got_bytes, raw)
@@ -916,7 +910,7 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
         self.assertEqual(got_epoch, "epoch-pre-join")
         self.assertEqual(self.fake_redis.get(ydoc_epoch_key(self.project.id)), b"epoch-pre-join")
 
-        # Joiner edits against synced old lineage -> applied cleanly with zero lost edits
+        # Joiner edits against old lineage still apply cleanly
         client_doc = Y.YDoc(client_id=202)
         Y.apply_update(client_doc, got_bytes)
         client_sv = Y.encode_state_vector(client_doc)
@@ -934,13 +928,12 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
         Y.apply_update(final_doc, self.fake_redis.get(ydoc_key(self.project.id)))
         self.assertEqual(str(final_doc.get_text("codetext")), "base = 1\nadded = 2\n")
 
-        # Also verify joiner present BEFORE compaction starts aborts immediately
+        # Joiner already present before compaction starts
         self.assertGreater(self.fake_redis.hlen(active_set_key(self.project.id)), 0)
         with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
             self.assertFalse(redis_helpers.compact_ydoc_if_empty(self.project.id))
 
-        # And after room empties and compacts, an offline client sending sync_step1 with
-        # the old epoch gets epoch_mismatch=True and the consistent new-epoch trio.
+        # After room empties and compacts, stale sync_step1 returns epoch_mismatch with the new trio
         self.fake_redis.hashes.pop(active_set_key(self.project.id), None)
         with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
             self.assertTrue(redis_helpers.compact_ydoc_if_empty(self.project.id))
@@ -1010,9 +1003,7 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
         from codes import tasks
         from utils import redis_helpers
 
-        # 1. Saved text path via persist_project_on_disconnect:
-        #    Persists to DB, compacts, updates saved_hash to new epoch, clears dirty,
-        #    and a subsequent persist_ydoc_to_db executes 0 DB queries.
+        # Saved text path: persist + compact should update saved_hash and skip DB on next run
         raw, sv = self._build_bloated_doc(final_text="saved_var = 1\n")
         self._seed_redis(raw, sv, epoch="epoch-saved-1", dirty=True)
 
@@ -1032,13 +1023,11 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
             compute_ydoc_state_hash(new_bytes, new_epoch),
         )
 
-        # Follow-up persist must skip Postgres completely (0 queries)
         with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
             with self.assertNumQueries(0):
                 self.assertTrue(redis_helpers.persist_ydoc_to_db(self.project.id))
 
-        # 2. Unsaved text path: compact directly while text is NOT yet saved to DB
-        #    -> compaction must NOT update saved_hash and must leave project dirty so autosave writes it.
+        # Unsaved text path: compacting without saving leaves project dirty and saved_hash untouched
         raw2, sv2 = self._build_bloated_doc(final_text="unsaved_var = 2\n")
         self._seed_redis(
             raw2,
@@ -1057,14 +1046,11 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
             "stale-previous-hash",
         )
 
-        # Next persist MUST write the unsaved text to Postgres
         with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
             self.assertTrue(redis_helpers.persist_ydoc_to_db(self.project.id))
         self.assertEqual(Code.objects.get(project=self.project).content, "unsaved_var = 2\n")
 
-        # 3. Late edit between persist_ydoc_to_db and compact_ydoc_if_empty inside
-        #    persist_project_on_disconnect -> compaction compacts newer bytes with text_saved=False
-        #    and wrapper leaves project in DIRTY_PROJECTS_SET so autosave saves the late edit.
+        # Edit landing between persist and compact stays dirty for next snapshot
         raw3, sv3 = self._build_bloated_doc(final_text="before_late = 3\n")
         raw3_late, sv3_late = self._build_bloated_doc(final_text="after_late = 4\n")
         self._seed_redis(raw3, sv3, epoch="epoch-late-1", dirty=True)
@@ -1099,7 +1085,7 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
             "width": 2.0,
             "points": [{"x": 1.0, "y": 2.0}, {"x": 20.0, "y": 40.0}],
         }]
-        # Build a bloated state strictly over the 70 KB cap (> 71680 bytes) with tiny visible content
+        # Bloated doc over 70 KB cap with small visible content
         raw, sv = self._build_bloated_doc(
             final_text=expected_text,
             final_drawings=expected_drawings,
@@ -1114,7 +1100,6 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
             res = persist_project_on_disconnect(self.project.id)
 
         self.assertEqual(res["processed"], [self.project.id])
-        # Rescued: state back well under 70 KB, new epoch, text persisted to Postgres in same job, dirty cleared
         new_bytes = self.fake_redis.get(ydoc_key(self.project.id))
         new_epoch = self.fake_redis.get(ydoc_epoch_key(self.project.id)).decode("utf-8")
         self.assertLess(len(new_bytes), 1024)
@@ -1126,18 +1111,16 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
             compute_ydoc_state_hash(new_bytes, new_epoch),
         )
 
-        # Drawings preserved and _liveId stripped
         check_doc = Y.YDoc()
         Y.apply_update(check_doc, new_bytes)
         self.assertEqual(str(check_doc.get_text("codetext")), expected_text)
         self.assertEqual(list(check_doc.get_array("drawings")), expected_drawings)
 
-        # Subsequent persist hits hash match (0 DB queries)
         with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
             with self.assertNumQueries(0):
                 self.assertTrue(redis_helpers.persist_ydoc_to_db(self.project.id))
 
-        # Counter-case: genuinely >70 KB visible content cannot be rescued -> stays uncompacted & unpersisted
+        # Genuinely >70 KB visible content should stay untouched
         other_project = Project.objects.create(project_name="Genuinely Large", group=self.group)
         huge_doc = Y.YDoc(client_id=77)
         with huge_doc.begin_transaction() as txn:
@@ -1160,13 +1143,12 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
     def test_candidate_based_threshold_for_drawing_heavy_docs_and_8kb_savings(self):
         from utils import redis_helpers
 
-        # Unit check of candidate-based threshold rule: <= 2/3 OR saves >= 8 KB
-        self.assertTrue(redis_helpers.is_compaction_worthwhile(30 * 1024, 20 * 1024))   # exact 2/3
-        self.assertFalse(redis_helpers.is_compaction_worthwhile(24 * 1024, 17 * 1024))  # >2/3 and saves 7KB < 8KB
-        self.assertTrue(redis_helpers.is_compaction_worthwhile(40 * 1024, 32 * 1024))   # >2/3 but saves exact 8KB
-        self.assertFalse(redis_helpers.is_compaction_worthwhile(20 * 1024, 20 * 1024))  # not smaller
+        self.assertTrue(redis_helpers.is_compaction_worthwhile(30 * 1024, 20 * 1024))
+        self.assertFalse(redis_helpers.is_compaction_worthwhile(24 * 1024, 17 * 1024))
+        self.assertTrue(redis_helpers.is_compaction_worthwhile(40 * 1024, 32 * 1024))
+        self.assertFalse(redis_helpers.is_compaction_worthwhile(20 * 1024, 20 * 1024))
 
-        # Drawing-heavy clean doc (>16 KB binary CRDT, zero bloat) -> untouched
+        # Clean drawing-heavy doc (>16 KB, no bloat) stays untouched
         heavy_drawings = [
             {
                 "type": "draw",
@@ -1189,8 +1171,7 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
             self.assertFalse(redis_helpers.compact_ydoc_if_empty(self.project.id))
         self.assertEqual(self.fake_redis.get(ydoc_epoch_key(self.project.id)), b"epoch-clean-draw")
 
-        # Drawing-heavy doc WITH >8 KB history bloat (where JSON size of drawings would far
-        # exceed half of encoded state, so a JSON estimate would miss it) -> DOES compact!
+        # Bloated drawing-heavy doc where JSON size would look large, but binary candidate saves >= 8 KB
         import json as _json
         bloated_bytes, bloated_sv = self._build_bloated_doc(
             final_text="print('bloated drawings')\n",
@@ -1198,7 +1179,6 @@ class YDocCompactionPhase1Tests(TransactionTestCase):
             churn_rounds=1000,
         )
         drawings_json_bytes = len(_json.dumps(heavy_drawings[:14], separators=(",", ":")).encode("utf-8"))
-        # Confirm this is the exact case JSON estimation misjudges (2x JSON > encoded), yet candidate saves >= 8 KB
         self.assertGreater(2 * drawings_json_bytes, len(bloated_bytes))
         self._seed_redis(bloated_bytes, bloated_sv, epoch="epoch-bloated-draw")
 

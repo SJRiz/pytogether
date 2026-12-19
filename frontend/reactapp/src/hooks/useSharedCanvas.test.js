@@ -58,7 +58,7 @@ test('renderCanvasStrokes renders committed strokes, remote live strokes, and lo
   const awarenessB = new Awareness(docB);
 
   try {
-    // Local client B also has a liveStroke in awareness that must be skipped in remote pass
+    // Local awareness liveStroke should be skipped during the remote pass
     awarenessB.setLocalStateField('liveStroke', {
       type: 'draw',
       color: '#00FF00',
@@ -66,7 +66,6 @@ test('renderCanvasStrokes renders committed strokes, remote live strokes, and lo
       points: [{ x: 1, y: 1 }, { x: 2, y: 2 }],
     });
 
-    // Remote client A broadcasts a live draw stroke
     awarenessA.setLocalStateField('user', { id: '1', name: 'alice', color: '#EF4444' });
     awarenessA.setLocalStateField('cursor', { anchor: 0, head: 5 });
     awarenessA.setLocalStateField('liveStroke', {
@@ -83,7 +82,6 @@ test('renderCanvasStrokes renders committed strokes, remote live strokes, and lo
     const committed = [
       { type: 'draw', color: '#EF4444', width: 2, points: [{ x: 10, y: 10 }, { x: 15, y: 15 }] },
       { type: 'erase', color: '#EF4444', width: 20, points: [{ x: 50, y: 50 }, { x: 60, y: 60 }] },
-      // Legacy persisted partial with _liveId must still render identically
       { type: 'highlight', color: 'rgba(255, 255, 0, 0.15)', width: 20, points: [{ x: 70, y: 70 }, { x: 80, y: 80 }], _liveId: 'live_old' },
     ];
 
@@ -241,7 +239,7 @@ test('setLocalStateField liveStroke preserves user and cursor awareness and crea
     awareness.setLocalStateField('user', { id: '7', name: 'bob', color: '#10B981', colorLight: '#10B98133' });
     awareness.setLocalStateField('cursor', { anchor: 2, head: 6 });
 
-    // Simulate 10 live ticks at 50ms: zero Y.Doc updates!
+    // 10 live awareness ticks shouldn't touch the YDoc
     const pts = [{ x: 0, y: 0 }];
     for (let i = 1; i <= 10; i++) {
       pts.push({ x: i * 10, y: i * 5 });

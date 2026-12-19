@@ -43,7 +43,7 @@ export function renderCanvasStrokes(ctx, {
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  // 1. Committed strokes stored in the Y.Doc
+  // Committed strokes from Y.Doc
   drawings.forEach(path => {
     if (!path || !Array.isArray(path.points) || path.points.length < 2) return;
 
@@ -55,10 +55,10 @@ export function renderCanvasStrokes(ctx, {
     ctx.closePath();
   });
 
-  // Reset composite so remote live previews and local in-progress indicator draw normally
+  // Reset composite so previews draw normally
   ctx.globalCompositeOperation = 'source-over';
 
-  // 2. Remote in-progress strokes from ephemeral awareness state
+  // Remote in-progress strokes from awareness
   if (awareness) {
     awareness.getStates().forEach((state, clientID) => {
       if (clientID === awareness.clientID) return;
@@ -82,7 +82,7 @@ export function renderCanvasStrokes(ctx, {
     });
   }
 
-  // 3. Local in-progress stroke so it doesn't disappear during Y.js/awareness redraws
+  // Local in-progress stroke so it doesn't disappear during redraws
   if (isDrawing && currentPath.length >= 2) {
     // For eraser, only show a short trailing indicator (last 30 points)
     const points = drawingMode === 'erase'
@@ -173,7 +173,7 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
   const redrawAllRef = useRef(redrawAll);
   redrawAllRef.current = redrawAll;
 
-  // Subscribe to awareness changes so remote live strokes render without stale redrawAll closures
+  // Listen for remote live strokes (ref avoids stale redrawAll closures)
   useEffect(() => {
     const awareness = awarenessRef?.current;
     if (!awareness || !isSynced) return;
@@ -201,7 +201,7 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
     };
   }, [awarenessRef, isSynced, docRevision]);
 
-  // Clean up active live stroke if drawing mode changes/exits or drawings are hidden mid-stroke
+  // Cancel in-progress stroke if drawing mode changes or drawings are hidden
   useEffect(() => {
     if (isDrawingRef.current) {
       isDrawingRef.current = false;
@@ -213,7 +213,7 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
     }
   }, [drawingMode, showDrawings, clearLiveStroke]);
 
-  // Clean up live stroke interval and awareness state on unmount
+  // Clean up live stroke on unmount
   useEffect(() => {
     return () => {
       isDrawingRef.current = false;
@@ -330,7 +330,7 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
     let lastSentLength = 0;
     let lastSentAwareness = null;
 
-    // Broadcast partial stroke over awareness every 50ms so other users see it live
+    // Broadcast partial stroke over awareness every 50ms
     flushIntervalRef.current = setInterval(() => {
       const awareness = awarenessRef?.current;
       const pointCount = currentPathRef.current.length;
@@ -405,7 +405,7 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
           ydrawings.toArray()
         );
         if (mutations.length > 0) {
-          // Delete fully erased strokes and replace partially erased ones in one transaction (one undo step)
+          // Apply all cuts/deletes in one transaction so undo restores them together
           ydrawings.doc.transact(() => {
             for (let i = 0; i < mutations.length; i++) {
               const { index, replacements } = mutations[i];
@@ -417,7 +417,6 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
           });
           drawingUndoManagerRef.current?.stopCapturing();
         } else {
-          // No ink touched — clear temporary local erase indicator without touching the YDoc
           redrawAllRef.current();
         }
       } else {
@@ -433,11 +432,9 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
     );
 
     if (ydrawings && pathsToPush.length > 0) {
-      // Push final simplified stroke (or split chunks) in one transaction so undo removes it in one step
       ydrawings.push(pathsToPush);
       drawingUndoManagerRef.current?.stopCapturing();
     } else {
-      // Clear local in-progress preview without touching the YDoc
       redrawAllRef.current();
     }
   };

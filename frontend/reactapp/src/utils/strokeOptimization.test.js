@@ -51,7 +51,6 @@ test('erase over empty canvas produces zero commits, zero YDoc updates, and zero
 });
 
 test('erase whose bbox overlaps a diagonal drawing bbox without touching segments is discarded', () => {
-  // Long diagonal line from (0, 0) to (200, 200): bbox is [0..200, 0..200]
   const diagonalDrawing = {
     type: 'draw',
     color: '#EF4444',
@@ -59,8 +58,7 @@ test('erase whose bbox overlaps a diagonal drawing bbox without touching segment
     points: [{ x: 0, y: 0 }, { x: 200, y: 200 }],
   };
 
-  // Erase sweeps across the top-right corner of the diagonal's bbox: (160, 0) -> (200, 40)
-  // Closest distance to y=x is 160 / sqrt(2) ~= 113px >> 11px threshold
+  // Top-right corner of the diagonal's bbox, well away from y=x
   const cornerErase = {
     type: 'erase',
     color: '#EF4444',
@@ -86,37 +84,35 @@ test('erase crossing or grazing existing ink within half-widths is kept, and jus
     points: [{ x: 50, y: 300 }, { x: 150, y: 300 }],
   };
 
-  // Direct crossing of draw stroke
+  // Direct crossing
   assert.equal(eraseIntersectsDrawings({
     type: 'erase', color: '#000', width: 20,
     points: [{ x: 100, y: 80 }, { x: 100, y: 120 }],
   }, [drawStroke]), true);
 
-  // Grazing draw stroke at exact half-width sum: (20 + 2) / 2 = 11px
+  // Grazing at exact half-width sum: (20 + 2) / 2 = 11px
   assert.equal(eraseIntersectsDrawings({
     type: 'erase', color: '#000', width: 20,
     points: [{ x: 60, y: 111 }, { x: 140, y: 111 }],
   }, [drawStroke]), true);
 
-  // Just outside half-width sum: 12px > 11px -> discarded
   assert.equal(eraseIntersectsDrawings({
     type: 'erase', color: '#000', width: 20,
     points: [{ x: 60, y: 112 }, { x: 140, y: 112 }],
   }, [drawStroke]), false);
 
-  // Grazing highlight stroke at exact half-width sum: (20 + 20) / 2 = 20px
+  // Highlight half-width sum: (20 + 20) / 2 = 20px
   assert.equal(eraseIntersectsDrawings({
     type: 'erase', color: '#000', width: 20,
     points: [{ x: 60, y: 320 }, { x: 140, y: 320 }],
   }, [highlightStroke]), true);
 
-  // Just outside highlight half-width sum: 21px > 20px -> discarded
   assert.equal(eraseIntersectsDrawings({
     type: 'erase', color: '#000', width: 20,
     points: [{ x: 60, y: 321 }, { x: 140, y: 321 }],
   }, [highlightStroke]), false);
 
-  // Respects widths stored on path objects (not hardcoded per type)
+  // Uses path.width instead of hardcoding per type
   const customWidthStroke = {
     type: 'draw',
     color: '#000',
@@ -125,11 +121,11 @@ test('erase crossing or grazing existing ink within half-widths is kept, and jus
   };
   assert.equal(eraseIntersectsDrawings({
     type: 'erase', color: '#000', width: 10,
-    points: [{ x: 20, y: 8 }, { x: 80, y: 8 }], // (10 + 6) / 2 = 8 -> touching
+    points: [{ x: 20, y: 8 }, { x: 80, y: 8 }],
   }, [customWidthStroke]), true);
   assert.equal(eraseIntersectsDrawings({
     type: 'erase', color: '#000', width: 10,
-    points: [{ x: 20, y: 9 }, { x: 80, y: 9 }], // 9 > 8 -> miss
+    points: [{ x: 20, y: 9 }, { x: 80, y: 9 }],
   }, [customWidthStroke]), false);
 });
 
@@ -182,12 +178,12 @@ test('decimation collapses dense points, rounds to integers, and always preserve
 });
 
 test('iterative RDP collapses straight lines, preserves curves within epsilon, handles closed loops and 5000 points', () => {
-  // 1. Straight line -> 2 points (exact endpoints)
+  // Straight line collapses to endpoints
   const straight = Array.from({ length: 200 }, (_, i) => ({ x: i * 2, y: 50 }));
   const straightSimp = simplifyRDP(straight, RDP_EPSILON_PX);
   assert.deepEqual(straightSimp, [{ x: 0, y: 50 }, { x: 398, y: 50 }]);
 
-  // 2. Smooth curve -> every original point stays within epsilon of the simplified polyline
+  // Curve stays within epsilon
   const curve = Array.from({ length: 300 }, (_, i) => ({
     x: i * 2,
     y: Math.round(100 + 40 * Math.sin(i * 0.08)),
@@ -197,7 +193,6 @@ test('iterative RDP collapses straight lines, preserves curves within epsilon, h
   assert.deepEqual(curveSimp[0], curve[0]);
   assert.deepEqual(curveSimp[curveSimp.length - 1], curve[curve.length - 1]);
 
-  // Verify max Hausdorff deviation from original points to simplified segments <= epsilon
   for (const p of curve) {
     let minDistSq = Infinity;
     for (let j = 0; j < curveSimp.length - 1; j++) {
@@ -207,7 +202,7 @@ test('iterative RDP collapses straight lines, preserves curves within epsilon, h
     assert.ok(Math.sqrt(minDistSq) <= RDP_EPSILON_PX + 1e-9);
   }
 
-  // 3. Closed loop (first point == last point) does not collapse to 2 points
+  // Closed loop (start == end)
   const circle = Array.from({ length: 101 }, (_, i) => {
     const theta = (i / 100) * Math.PI * 2;
     return roundPoint(100 + 50 * Math.cos(theta), 100 + 50 * Math.sin(theta));
@@ -217,7 +212,7 @@ test('iterative RDP collapses straight lines, preserves curves within epsilon, h
   assert.deepEqual(circleSimp[0], circle[0]);
   assert.deepEqual(circleSimp[circleSimp.length - 1], circle[circle.length - 1]);
 
-  // 4. 5,000-point path simplifies iteratively with zero stack overflow
+  // 5,000-point path without stack overflow
   const huge = Array.from({ length: 5000 }, (_, i) => ({
     x: i * 3,
     y: Math.round(200 + 50 * Math.sin(i * 0.25)),
@@ -227,7 +222,6 @@ test('iterative RDP collapses straight lines, preserves curves within epsilon, h
   assert.deepEqual(hugeSimp[0], huge[0]);
   assert.deepEqual(hugeSimp[hugeSimp.length - 1], huge[huge.length - 1]);
 
-  // 5. Segment distance helper sanity check
   assert.equal(segmentToSegmentDistanceSq({ x: 0, y: 0 }, { x: 10, y: 10 }, { x: 0, y: 10 }, { x: 10, y: 0 }), 0);
   assert.equal(segmentToSegmentDistanceSq({ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 0, y: 5 }, { x: 10, y: 5 }), 25);
 });
@@ -345,10 +339,9 @@ test('normal draw, highlight, and single-click dot preserve expected commit/undo
 });
 
 test('segment-splitting eraser splits 2-point RDP line cleanly and deletes fully covered strokes', () => {
-  // 2-point horizontal line (0, 100) -> (200, 100), width 2
   const line = { type: 'draw', color: '#EF4444', width: 2, points: [{ x: 0, y: 100 }, { x: 200, y: 100 }] };
 
-  // 1. Vertical erase right across middle (100, 50) -> (100, 150), width 20 (cut radius = 11)
+  // Vertical erase across middle (cut radius = 11)
   const cutMid = subtractEraseFromStroke(line, {
     type: 'erase', color: '#000', width: 20, points: [{ x: 100, y: 50 }, { x: 100, y: 150 }],
   });
@@ -359,26 +352,25 @@ test('segment-splitting eraser splits 2-point RDP line cleanly and deletes fully
   assert.equal(cutMid[0].color, '#EF4444');
   assert.equal(cutMid[0].width, 2);
 
-  // 2. Re-erasing through the exact same already-erased gap (100, 50)->(100, 150) touches nothing -> 0 mutations!
+  // Re-erasing through the already-erased gap is a no-op
   const repeatMutations = computeEraseMutations(
     { type: 'erase', color: '#000', width: 20, points: [{ x: 100, y: 50 }, { x: 100, y: 150 }] },
     cutMid
   );
   assert.deepEqual(repeatMutations, []);
 
-  // 3. Full horizontal erase covering the entire stroke -> returns [] (delete completely)
+  // Full erase deletes the whole stroke
   const cutAll = subtractEraseFromStroke(line, {
     type: 'erase', color: '#000', width: 20, points: [{ x: 0, y: 100 }, { x: 200, y: 100 }],
   });
   assert.deepEqual(cutAll, []);
 
-  // 4. Erase that misses the stroke -> returns null (untouched)
+  // Miss returns null
   const miss = subtractEraseFromStroke(line, {
     type: 'erase', color: '#000', width: 20, points: [{ x: 0, y: 120 }, { x: 200, y: 120 }],
   });
   assert.equal(miss, null);
 
-  // 5. segmentCapsuleInterval sanity check
   const interval = segmentCapsuleInterval({ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 50, y: -10 }, { x: 50, y: 10 }, 10);
   assert.ok(interval && Math.abs(interval[0] - 0.4) < 1e-6 && Math.abs(interval[1] - 0.6) < 1e-6);
 });
@@ -389,7 +381,6 @@ test('computeEraseMutations shrinks YDoc storage, cleans up orphaned legacy eras
   const undoManager = new Y.UndoManager(ydrawings);
 
   try {
-    // Seed 20 curved strokes + 1 legacy erase stroke
     for (let s = 0; s < 20; s++) {
       const pts = Array.from({ length: 40 }, (_, i) => ({ x: i * 5, y: 50 + s * 10 + (i % 2) * 4 }));
       ydrawings.push([{ type: 'draw', color: '#EF4444', width: 2, points: pts }]);
@@ -409,7 +400,6 @@ test('computeEraseMutations shrinks YDoc storage, cleans up orphaned legacy eras
     const bytesBefore = measureServerBytes();
     assert.ok(bytesBefore > 10000, `expected >10KB before erase, got ${bytesBefore}`);
 
-    // Big scrubbing erase sweeping over all 20 strokes
     const scrubPoints = [];
     for (let y = 45; y <= 255; y += 15) {
       scrubPoints.push({ x: 0, y }, { x: 200, y });
@@ -428,13 +418,11 @@ test('computeEraseMutations shrinks YDoc storage, cleans up orphaned legacy eras
     });
     undoManager.stopCapturing();
 
-    // All 20 strokes + orphaned legacy erase gone, zero new erase paths stored, server bytes collapsed!
     assert.equal(ydrawings.length, 0);
     assert.equal(ydrawings.toArray().some((d) => d.type === 'erase'), false);
     const bytesAfter = measureServerBytes();
     assert.ok(bytesAfter < 100, `expected server bytes <100 after full erase, got ${bytesAfter}`);
 
-    // Undo restores all strokes in ONE step; redo erases them all again in ONE step!
     undoManager.undo();
     assert.equal(ydrawings.length, 21);
     undoManager.redo();

@@ -36,8 +36,7 @@ export function mergePendingUpdates(updates) {
   return Y.mergeUpdates(updates);
 }
 
-// Measure GC'd byte length matching server Redis state (client UndoManager disables GC on tracked types).
-// Fast-paths below `gcCheckThreshold` so normal edits allocate no temporary Y.Doc.
+// Measure GC'd byte size (local UndoManager keeps deleted items around, unlike the server YDoc)
 export function getEffectiveYDocByteLength(ydoc, gcCheckThreshold = 0) {
   if (!ydoc) return 0;
   const raw = Y.encodeStateAsUpdate(ydoc);
