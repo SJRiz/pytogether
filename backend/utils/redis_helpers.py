@@ -1,15 +1,19 @@
 import hashlib
+import logging
 import os
 import random
+import uuid
 import redis
 import redis.asyncio as aioredis
-from y_py import YDoc, apply_update
+from y_py import YDoc, apply_update, encode_state_as_update, encode_state_vector
 
 from django.db import IntegrityError
 from django.utils import timezone
 from django.conf import settings
 from projects.models import Project
 from codes.models import Code
+
+logger = logging.getLogger(__name__)
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
 ASYNC_REDIS = aioredis.from_url(REDIS_URL)
@@ -18,6 +22,10 @@ SYNC_REDIS = redis.from_url(REDIS_URL)
 ACTIVE_PROJECTS_SET = "projects:active"     # set of all active projects (projects with at least one active editor)
 DIRTY_PROJECTS_SET = "projects:dirty"       # set of all projects that have been edited after the autosave
 YDOC_TTL_SECONDS = 86400
+COMPACT_EMPTY_MIN_BYTES = 16 * 1024         # minimum encoded YDoc size before room-empty compaction triggers
+COMPACT_MAX_CANDIDATE_NUM = 2               # candidate must be <= 2/3 of current state size ...
+COMPACT_MAX_CANDIDATE_DEN = 3
+COMPACT_MIN_SAVINGS_BYTES = 8 * 1024        # ... OR save at least 8 KB
 
 # Atomically clear dirty marker only if Redis doc bytes didn't change mid-persist
 CLEAR_DIRTY_IF_UNCHANGED_LUA = """
@@ -26,6 +34,26 @@ if (not cur) or (cur == ARGV[1]) then
     return redis.call('SREM', KEYS[2], ARGV[2])
 end
 return 0
+"""
+
+# Atomically swap compacted state+SV+epoch(+optional saved_hash) only if room is
+# still empty and YDoc bytes did not change since extraction.
+# Returns: 1 = swapped, 0 = room non-empty (joiner arrived), -1 = state changed.
+COMPACT_SWAP_IF_EMPTY_AND_UNCHANGED_LUA = """
+if redis.call('HLEN', KEYS[5]) ~= 0 then
+    return 0
+end
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+    return -1
+end
+local ttl = tonumber(ARGV[5])
+redis.call('SET', KEYS[1], ARGV[2], 'EX', ttl)
+redis.call('SET', KEYS[2], ARGV[3], 'EX', ttl)
+redis.call('SET', KEYS[3], ARGV[4], 'EX', ttl)
+if ARGV[6] ~= '' then
+    redis.call('SET', KEYS[4], ARGV[6], 'EX', ttl)
+end
+return 1
 """
 
 
@@ -236,3 +264,236 @@ def _refresh_ydoc_ttls(project_id, epoch_str=""):
     if epoch_str:
         pipe.expire(ydoc_epoch_key(project_id), YDOC_TTL_SECONDS)
     pipe.execute()
+
+
+def extract_ydoc_content(bytes_val):
+    """Extract current plain text and final drawings (stripping legacy _liveId partials).
+
+    Uses y_py get_text()/get_array(), which leak Rust YDoc memory in y-py 0.6.2,
+    so this must only run in the recycled Celery worker — never in Daphne.
+    """
+    ydoc = YDoc()
+    apply_update(ydoc, bytes_val)
+    text = str(ydoc.get_text("codetext"))
+    raw_drawings = list(ydoc.get_array("drawings"))
+    drawings = [
+        item for item in raw_drawings
+        if not (isinstance(item, dict) and "_liveId" in item)
+    ]
+    return text, drawings
+
+
+def is_compaction_worthwhile(
+    old_bytes_len,
+    new_bytes_len,
+    max_ratio_num=COMPACT_MAX_CANDIDATE_NUM,
+    max_ratio_den=COMPACT_MAX_CANDIDATE_DEN,
+    min_savings_bytes=COMPACT_MIN_SAVINGS_BYTES,
+):
+    """Decide from actual candidate bytes whether compaction saves enough to swap epochs.
+
+    Drawings encode far more compactly in CRDT binary than as JSON, so deciding from
+    actual candidate bytes avoids misjudging drawing-heavy projects.
+    """
+    if new_bytes_len >= old_bytes_len:
+        return False
+    if max_ratio_num is not None and (new_bytes_len * max_ratio_den <= old_bytes_len * max_ratio_num):
+        return True
+    return (old_bytes_len - new_bytes_len) >= min_savings_bytes
+
+
+def build_compacted_ydoc(text, drawings):
+    """Build a fresh history-free YDoc containing only current text and final drawings.
+
+    Must only run in the recycled Celery worker (calls y_py get_text()/get_array()).
+    """
+    fresh = YDoc()
+    if text or drawings:
+        with fresh.begin_transaction() as txn:
+            if text:
+                fresh.get_text("codetext").extend(txn, text)
+            if drawings:
+                fresh.get_array("drawings").extend(txn, drawings)
+    return encode_state_as_update(fresh), encode_state_vector(fresh)
+
+
+def verify_compacted_ydoc(new_bytes, expected_text, expected_drawings, old_bytes_len):
+    """Verify compacted YDoc matches visible content exactly and actually shrank."""
+    if not new_bytes or len(new_bytes) >= old_bytes_len:
+        new_len = len(new_bytes) if new_bytes else 0
+        return False, f"fresh state is not smaller ({new_len} >= {old_bytes_len})"
+
+    verify_doc = YDoc()
+    apply_update(verify_doc, new_bytes)
+    verify_text = str(verify_doc.get_text("codetext"))
+    if verify_text != expected_text:
+        return (
+            False,
+            f"text mismatch (expected {len(expected_text)} chars, got {len(verify_text)} chars)",
+        )
+
+    verify_drawings = list(verify_doc.get_array("drawings"))
+    if verify_drawings != expected_drawings:
+        return (
+            False,
+            f"drawings mismatch (expected {len(expected_drawings)} items, got {len(verify_drawings)} items)",
+        )
+
+    return True, None
+
+
+def build_and_verify_compacted_ydoc(
+    bytes_val,
+    min_bytes=COMPACT_EMPTY_MIN_BYTES,
+    max_ratio_num=COMPACT_MAX_CANDIDATE_NUM,
+    max_ratio_den=COMPACT_MAX_CANDIDATE_DEN,
+    min_savings_bytes=COMPACT_MIN_SAVINGS_BYTES,
+):
+    """Evaluate thresholds from actual candidate bytes, rebuild fresh YDoc, and verify losslessly."""
+    old_bytes_len = len(bytes_val)
+    if old_bytes_len <= min_bytes:
+        return {"status": "below_threshold"}
+
+    text, drawings = extract_ydoc_content(bytes_val)
+    text_bytes = len(text.encode("utf-8"))
+    new_bytes, new_sv = build_compacted_ydoc(text, drawings)
+
+    if not is_compaction_worthwhile(
+        old_bytes_len,
+        len(new_bytes),
+        max_ratio_num=max_ratio_num,
+        max_ratio_den=max_ratio_den,
+        min_savings_bytes=min_savings_bytes,
+    ):
+        return {"status": "below_threshold"}
+
+    ok, reason = verify_compacted_ydoc(new_bytes, text, drawings, old_bytes_len)
+    if not ok:
+        return {
+            "status": "verify_failed",
+            "reason": reason,
+            "old_bytes_len": old_bytes_len,
+        }
+
+    return {
+        "status": "compacted",
+        "new_bytes": new_bytes,
+        "new_sv": new_sv,
+        "old_bytes_len": old_bytes_len,
+        "text_bytes": text_bytes,
+        "drawings_count": len(drawings),
+    }
+
+
+def compact_ydoc_if_empty(project_id):
+    """Compact an empty room's bloated Redis YDoc under the per-project edit lock.
+
+    Runs only in recycled Celery workers. Safe against concurrent joiners: re-checks
+    HLEN == 0 inside the lock and again atomically in Redis Lua at commit time alongside
+    a compare-and-swap on the doc bytes so a client connecting via lock-free MGET can
+    never observe a mixed lineage or edit against an obsolete epoch.
+
+    Returns a summary dict (truthy) on swap, or None if skipped/aborted.
+    """
+    if SYNC_REDIS.hlen(active_set_key(project_id)) != 0:
+        return None
+
+    lock = SYNC_REDIS.lock(ydoc_lock_key(project_id), timeout=10, blocking_timeout=2)
+    if not lock.acquire(blocking=True):
+        return None
+
+    try:
+        if SYNC_REDIS.hlen(active_set_key(project_id)) != 0:
+            return None
+
+        bytes_val, _sv_val, epoch_val, saved_hash_val = SYNC_REDIS.mget(
+            ydoc_key(project_id),
+            ydoc_sv_key(project_id),
+            ydoc_epoch_key(project_id),
+            ydoc_saved_hash_key(project_id),
+        )
+        if not bytes_val:
+            return None
+
+        result = build_and_verify_compacted_ydoc(
+            bytes_val,
+            min_bytes=COMPACT_EMPTY_MIN_BYTES,
+            max_ratio_num=COMPACT_MAX_CANDIDATE_NUM,
+            max_ratio_den=COMPACT_MAX_CANDIDATE_DEN,
+            min_savings_bytes=COMPACT_MIN_SAVINGS_BYTES,
+        )
+        if result["status"] == "below_threshold":
+            return None
+        if result["status"] == "verify_failed":
+            logger.error(
+                "YDoc compaction aborted for project %s: verification failed (%s); keeping old state (%d bytes)",
+                project_id,
+                result["reason"],
+                result["old_bytes_len"],
+            )
+            return None
+
+        old_epoch = (
+            epoch_val.decode("utf-8")
+            if isinstance(epoch_val, bytes)
+            else (epoch_val or "")
+        )
+        old_saved_hash = (
+            saved_hash_val.decode("utf-8", errors="ignore")
+            if isinstance(saved_hash_val, bytes)
+            else (saved_hash_val or "")
+        )
+        text_already_saved = bool(
+            old_saved_hash and old_saved_hash == compute_ydoc_state_hash(bytes_val, old_epoch)
+        )
+
+        new_epoch = uuid.uuid4().hex
+        new_bytes = result["new_bytes"]
+        new_sv = result["new_sv"]
+        new_saved_hash = (
+            compute_ydoc_state_hash(new_bytes, new_epoch) if text_already_saved else ""
+        )
+
+        swapped = SYNC_REDIS.eval(
+            COMPACT_SWAP_IF_EMPTY_AND_UNCHANGED_LUA,
+            5,
+            ydoc_key(project_id),
+            ydoc_sv_key(project_id),
+            ydoc_epoch_key(project_id),
+            ydoc_saved_hash_key(project_id),
+            active_set_key(project_id),
+            bytes_val,
+            new_bytes,
+            new_sv,
+            new_epoch,
+            str(YDOC_TTL_SECONDS),
+            new_saved_hash,
+        )
+        if swapped != 1:
+            return None
+
+        logger.info(
+            "Compacted YDoc project=%s old_bytes=%d new_bytes=%d text_bytes=%d drawings=%d",
+            project_id,
+            result["old_bytes_len"],
+            len(new_bytes),
+            result["text_bytes"],
+            result["drawings_count"],
+        )
+        return {
+            "new_bytes": new_bytes,
+            "new_sv": new_sv,
+            "new_epoch": new_epoch,
+            "old_bytes_len": result["old_bytes_len"],
+            "text_bytes": result["text_bytes"],
+            "drawings_count": result["drawings_count"],
+            "text_saved": text_already_saved,
+        }
+    except Exception as e:
+        logger.error("Error compacting YDoc for project %s: %s", project_id, e)
+        return None
+    finally:
+        try:
+            lock.release()
+        except Exception:
+            pass
