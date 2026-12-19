@@ -12,12 +12,15 @@ from rest_framework.test import APIClient
 
 from codes.consumers import YjsCodeConsumer
 from codes.models import Code
-from codes.tasks import snapshot_dirty_projects
+from codes.tasks import persist_project_on_disconnect, snapshot_dirty_projects
 from projects.models import Project
 from usergroups.models import Group
 from utils.redis_helpers import (
+    COMPACT_EMPTY_MIN_BYTES,
     DIRTY_PROJECTS_SET,
     YDOC_TTL_SECONDS,
+    active_set_key,
+    compute_ydoc_state_hash,
     encode_initial_ytext_state,
     ydoc_epoch_key,
     ydoc_key,
@@ -174,6 +177,20 @@ class FakeRedis:
                 yield k
 
     def eval(self, script, numkeys, *args):
+        if "HLEN" in script and "KEYS[5]" in script:
+            ydoc_k, sv_k, epoch_k, saved_k, active_k = args[0:5]
+            expected_old, new_bytes, new_sv, new_epoch, ttl, new_saved = args[5:11]
+            if self.hlen(active_k) != 0:
+                return 0
+            if self.kv.get(ydoc_k) != expected_old:
+                return -1
+            ttl_int = int(ttl)
+            self.set(ydoc_k, new_bytes, ex=ttl_int)
+            self.set(sv_k, new_sv, ex=ttl_int)
+            self.set(epoch_k, new_epoch, ex=ttl_int)
+            if new_saved:
+                self.set(saved_k, new_saved, ex=ttl_int)
+            return 1
         if "SREM" in script:
             ydoc_k, dirty_k, expected, member = args[0], args[1], args[2], args[3]
             cur = self.kv.get(ydoc_k)
@@ -648,3 +665,525 @@ class YjsConsumerAsyncTests(TransactionTestCase):
         # Durable Redis YDoc state and dirty set must remain intact
         self.assertEqual(self.fake_redis.get(ydoc_key(self.project.id)), b"keep-ydoc")
         self.assertTrue(self.fake_redis.sismember(DIRTY_PROJECTS_SET, str(self.project.id)))
+
+
+class YDocCompactionPhase1Tests(TransactionTestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(email="compact_test@example.com", password="password123")
+        self.group = Group.objects.create(owner=self.user, group_name="Compact Group")
+        self.group.group_members.add(self.user)
+        self.project = Project.objects.create(project_name="Compact Project", group=self.group)
+        self.fake_redis = FakeRedis()
+        self.fake_async_redis = FakeAsyncRedis(self.fake_redis)
+
+    def _build_bloated_doc(
+        self,
+        final_text="print('final')\n",
+        final_drawings=None,
+        include_live_partials=False,
+        churn_rounds=1400,
+    ):
+        """Build a >16KB history-heavy YDoc via interleaved two-client edits and drawing churn."""
+        server = Y.YDoc(client_id=1)
+        c1 = Y.YDoc(client_id=100)
+        c2 = Y.YDoc(client_id=200)
+
+        with c1.begin_transaction() as txn:
+            c1.get_text("codetext").extend(txn, final_text)
+        init_upd = Y.encode_state_as_update(c1)
+        Y.apply_update(server, init_upd)
+        Y.apply_update(c2, init_upd)
+
+        # Interleaved edits from two clients prevent Yjs GC from merging tombstones
+        insert_pos = min(3, len(final_text))
+        for _ in range(churn_rounds):
+            sv1 = Y.encode_state_vector(c1)
+            with c1.begin_transaction() as txn:
+                c1.get_text("codetext").insert(txn, insert_pos, "a")
+            u1 = Y.encode_state_as_update(c1, sv1)
+            Y.apply_update(c2, u1)
+            Y.apply_update(server, u1)
+
+            sv2 = Y.encode_state_vector(c2)
+            with c2.begin_transaction() as txn:
+                c2.get_text("codetext").insert(txn, insert_pos, "b")
+                c2.get_text("codetext").delete_range(txn, insert_pos, 2)
+            u2 = Y.encode_state_as_update(c2, sv2)
+            Y.apply_update(c1, u2)
+            Y.apply_update(server, u2)
+
+        # Drawing partial churn
+        for j in range(10):
+            sv1 = Y.encode_state_vector(c1)
+            with c1.begin_transaction() as txn:
+                ydrawings = c1.get_array("drawings")
+                ydrawings.append(txn, {
+                    "type": "draw",
+                    "color": "#EF4444",
+                    "width": 2,
+                    "points": [{"x": k * 2.5, "y": j * 3.0} for k in range(8)],
+                    "_liveId": f"live_churn_{j}",
+                })
+                ydrawings.delete_range(txn, len(ydrawings) - 1, 1)
+            Y.apply_update(server, Y.encode_state_as_update(c1, sv1))
+
+        if final_drawings or include_live_partials:
+            sv1 = Y.encode_state_vector(c1)
+            with c1.begin_transaction() as txn:
+                ydrawings = c1.get_array("drawings")
+                if final_drawings:
+                    ydrawings.extend(txn, final_drawings)
+                if include_live_partials:
+                    ydrawings.append(txn, {
+                        "type": "draw",
+                        "color": "#000000",
+                        "width": 2,
+                        "points": [{"x": 1.0, "y": 2.0}, {"x": 3.0, "y": 4.0}],
+                        "_liveId": "live_leftover_123",
+                    })
+            Y.apply_update(server, Y.encode_state_as_update(c1, sv1))
+
+        raw = Y.encode_state_as_update(server)
+        sv = Y.encode_state_vector(server)
+        self.assertGreater(len(raw), COMPACT_EMPTY_MIN_BYTES)
+        return raw, sv
+
+    def _seed_redis(self, raw_bytes, sv_bytes, epoch="epoch-initial", saved_hash=None, dirty=False):
+        self.fake_redis.set(ydoc_key(self.project.id), raw_bytes, ex=YDOC_TTL_SECONDS)
+        self.fake_redis.set(ydoc_sv_key(self.project.id), sv_bytes, ex=YDOC_TTL_SECONDS)
+        self.fake_redis.set(ydoc_epoch_key(self.project.id), epoch.encode("utf-8"), ex=YDOC_TTL_SECONDS)
+        if saved_hash is not None:
+            self.fake_redis.set(ydoc_saved_hash_key(self.project.id), saved_hash.encode("utf-8"), ex=YDOC_TTL_SECONDS)
+        if dirty:
+            self.fake_redis.sadd(DIRTY_PROJECTS_SET, str(self.project.id))
+
+    def test_compaction_preserves_text_shrinks_history_and_is_idempotent(self):
+        from utils import redis_helpers
+
+        expected_text = "def greet(name):\n    return f'hello {name} 🚀'\n"
+        raw, sv = self._build_bloated_doc(final_text=expected_text)
+        self._seed_redis(raw, sv, epoch="epoch-old")
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis), \
+             self.assertLogs("utils.redis_helpers", level="INFO") as cm:
+            compacted = redis_helpers.compact_ydoc_if_empty(self.project.id)
+
+        self.assertTrue(compacted)
+        new_bytes = self.fake_redis.get(ydoc_key(self.project.id))
+        new_sv = self.fake_redis.get(ydoc_sv_key(self.project.id))
+        new_epoch = self.fake_redis.get(ydoc_epoch_key(self.project.id)).decode("utf-8")
+
+        self.assertLess(len(new_bytes), len(raw))
+        self.assertLess(len(new_bytes), 512)
+        self.assertNotEqual(new_epoch, "epoch-old")
+
+        check_doc = Y.YDoc()
+        Y.apply_update(check_doc, new_bytes)
+        self.assertEqual(str(check_doc.get_text("codetext")), expected_text)
+        self.assertEqual(new_sv, Y.encode_state_vector(check_doc))
+
+        for key in (
+            ydoc_key(self.project.id),
+            ydoc_sv_key(self.project.id),
+            ydoc_epoch_key(self.project.id),
+        ):
+            self.assertEqual(self.fake_redis.ttls.get(key), YDOC_TTL_SECONDS)
+
+        self.assertTrue(any(
+            f"project={self.project.id}" in line
+            and f"old_bytes={len(raw)}" in line
+            and f"new_bytes={len(new_bytes)}" in line
+            and f"text_bytes={len(expected_text.encode('utf-8'))}" in line
+            and "drawings=0" in line
+            for line in cm.output
+        ))
+
+        # Second run should be a no-op
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            second = redis_helpers.compact_ydoc_if_empty(self.project.id)
+        self.assertFalse(second)
+        self.assertEqual(self.fake_redis.get(ydoc_epoch_key(self.project.id)).decode("utf-8"), new_epoch)
+        self.assertEqual(self.fake_redis.get(ydoc_key(self.project.id)), new_bytes)
+
+    def test_compaction_preserves_drawings_and_strips_live_id_entries(self):
+        from utils import redis_helpers
+
+        expected_drawings = [
+            {
+                "type": "draw",
+                "color": "#EF4444",
+                "width": 2.0,
+                "points": [{"x": 10.5, "y": 20.0}, {"x": 30.0, "y": 40.25}],
+            },
+            {
+                "type": "highlight",
+                "color": "rgba(255, 255, 0, 0.15)",
+                "width": 20.0,
+                "points": [{"x": 1.0, "y": 2.0}, {"x": 50.0, "y": 2.0}],
+            },
+            {
+                "type": "erase",
+                "color": "#EF4444",
+                "width": 20.0,
+                "points": [{"x": 5.0, "y": 5.0}, {"x": 15.0, "y": 15.0}],
+            },
+        ]
+        raw, sv = self._build_bloated_doc(
+            final_text="x = 42\n",
+            final_drawings=expected_drawings,
+            include_live_partials=True,
+        )
+        self._seed_redis(raw, sv, epoch="epoch-draw")
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            compacted = redis_helpers.compact_ydoc_if_empty(self.project.id)
+
+        self.assertTrue(compacted)
+        new_bytes = self.fake_redis.get(ydoc_key(self.project.id))
+        check_doc = Y.YDoc()
+        Y.apply_update(check_doc, new_bytes)
+        self.assertEqual(str(check_doc.get_text("codetext")), "x = 42\n")
+        self.assertEqual(list(check_doc.get_array("drawings")), expected_drawings)
+
+    def test_below_threshold_docs_untouched_and_epoch_unchanged(self):
+        from utils import redis_helpers
+
+        # Small doc (<= 16KB)
+        small_doc = Y.YDoc(client_id=7)
+        with small_doc.begin_transaction() as txn:
+            small_doc.get_text("codetext").extend(txn, "x = 1\n")
+        small_bytes = Y.encode_state_as_update(small_doc)
+        small_sv = Y.encode_state_vector(small_doc)
+        self.assertLessEqual(len(small_bytes), COMPACT_EMPTY_MIN_BYTES)
+        self._seed_redis(small_bytes, small_sv, epoch="epoch-small")
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            self.assertFalse(redis_helpers.compact_ydoc_if_empty(self.project.id))
+        self.assertEqual(self.fake_redis.get(ydoc_key(self.project.id)), small_bytes)
+        self.assertEqual(self.fake_redis.get(ydoc_epoch_key(self.project.id)), b"epoch-small")
+
+        # Large clean doc (> 16KB, no bloat)
+        large_text = "a" * (20 * 1024)
+        large_doc = Y.YDoc(client_id=8)
+        with large_doc.begin_transaction() as txn:
+            large_doc.get_text("codetext").extend(txn, large_text)
+        large_bytes = Y.encode_state_as_update(large_doc)
+        large_sv = Y.encode_state_vector(large_doc)
+        self.assertGreater(len(large_bytes), COMPACT_EMPTY_MIN_BYTES)
+        self.assertLessEqual(len(large_bytes), 2 * len(large_text.encode("utf-8")))
+        self._seed_redis(large_bytes, large_sv, epoch="epoch-large-clean")
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            self.assertFalse(redis_helpers.compact_ydoc_if_empty(self.project.id))
+        self.assertEqual(self.fake_redis.get(ydoc_key(self.project.id)), large_bytes)
+        self.assertEqual(self.fake_redis.get(ydoc_epoch_key(self.project.id)), b"epoch-large-clean")
+
+    def test_joiner_during_room_empty_compaction_keeps_consistent_trio_and_preserves_edits(self):
+        from codes import consumers
+        from utils import redis_helpers
+
+        raw, sv = self._build_bloated_doc(final_text="base = 1\n")
+        self._seed_redis(raw, sv, epoch="epoch-pre-join")
+
+        # Simulate a client joining mid-compaction via HINCRBY + MGET
+        real_build = redis_helpers.build_and_verify_compacted_ydoc
+        joiner_bundle = {}
+
+        def build_while_joiner_connects(*args, **kwargs):
+            res = real_build(*args, **kwargs)
+            self.fake_redis.hashes[active_set_key(self.project.id)] = {str(self.user.pk): 1}
+            consumer = YjsCodeConsumer()
+            consumer.project_id = self.project.id
+            with patch.object(consumers, "ASYNC_REDIS", self.fake_async_redis):
+                joiner_bundle["trio"] = asyncio.run(consumer._get_or_create_ydoc_bundle())
+            return res
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis), \
+             patch.object(redis_helpers, "build_and_verify_compacted_ydoc", side_effect=build_while_joiner_connects):
+            compacted = redis_helpers.compact_ydoc_if_empty(self.project.id)
+
+        # Lua swap should abort since someone joined
+        self.assertFalse(compacted)
+        got_bytes, got_sv, got_epoch = joiner_bundle["trio"]
+        self.assertEqual(got_bytes, raw)
+        self.assertEqual(got_sv, sv)
+        self.assertEqual(got_epoch, "epoch-pre-join")
+        self.assertEqual(self.fake_redis.get(ydoc_epoch_key(self.project.id)), b"epoch-pre-join")
+
+        # Joiner edits against old lineage still apply cleanly
+        client_doc = Y.YDoc(client_id=202)
+        Y.apply_update(client_doc, got_bytes)
+        client_sv = Y.encode_state_vector(client_doc)
+        with client_doc.begin_transaction() as txn:
+            client_doc.get_text("codetext").extend(txn, "added = 2\n")
+        delta = Y.encode_state_as_update(client_doc, client_sv)
+
+        consumer = YjsCodeConsumer()
+        consumer.project_id = self.project.id
+        with patch.object(consumers, "ASYNC_REDIS", self.fake_async_redis):
+            ok, reason = asyncio.run(consumer._apply_update_to_redis_ydoc(self.project.id, delta))
+        self.assertTrue(ok, reason)
+
+        final_doc = Y.YDoc()
+        Y.apply_update(final_doc, self.fake_redis.get(ydoc_key(self.project.id)))
+        self.assertEqual(str(final_doc.get_text("codetext")), "base = 1\nadded = 2\n")
+
+        # Joiner already present before compaction starts
+        self.assertGreater(self.fake_redis.hlen(active_set_key(self.project.id)), 0)
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            self.assertFalse(redis_helpers.compact_ydoc_if_empty(self.project.id))
+
+        # After room empties and compacts, stale sync_step1 returns epoch_mismatch with the new trio
+        self.fake_redis.hashes.pop(active_set_key(self.project.id), None)
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            self.assertTrue(redis_helpers.compact_ydoc_if_empty(self.project.id))
+
+        new_epoch = self.fake_redis.get(ydoc_epoch_key(self.project.id)).decode("utf-8")
+        new_bytes = self.fake_redis.get(ydoc_key(self.project.id))
+        new_sv = self.fake_redis.get(ydoc_sv_key(self.project.id))
+
+        sent = []
+        reconnect_consumer = YjsCodeConsumer()
+        reconnect_consumer.project_id = self.project.id
+        reconnect_consumer.send_json = AsyncMock(side_effect=lambda payload: sent.append(payload))
+
+        import base64
+        import json as _json
+        with patch.object(consumers, "ASYNC_REDIS", self.fake_async_redis):
+            asyncio.run(reconnect_consumer.receive(text_data=_json.dumps({
+                "type": "sync_step1",
+                "sv_b64": base64.b64encode(sv).decode("ascii"),
+                "doc_epoch": "epoch-pre-join",
+            })))
+
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["type"], "sync")
+        self.assertTrue(sent[0]["epoch_mismatch"])
+        self.assertEqual(sent[0]["doc_epoch"], new_epoch)
+        self.assertEqual(base64.b64decode(sent[0]["ydoc_b64"]), new_bytes)
+        self.assertEqual(base64.b64decode(sent[0]["sv_b64"]), new_sv)
+
+    def test_verification_mismatch_aborts_loudly_and_keeps_old_state_intact(self):
+        from utils import redis_helpers
+
+        raw, sv = self._build_bloated_doc(final_text="important = True\n")
+        self._seed_redis(raw, sv, epoch="epoch-keep", saved_hash="saved-keep")
+
+        # Simulate a corrupted fresh build whose text differs from extracted text
+        bad_doc = Y.YDoc(client_id=999)
+        with bad_doc.begin_transaction() as txn:
+            bad_doc.get_text("codetext").extend(txn, "CORRUPTED")
+        bad_bytes = Y.encode_state_as_update(bad_doc)
+        bad_sv = Y.encode_state_vector(bad_doc)
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis), \
+             patch.object(redis_helpers, "build_compacted_ydoc", return_value=(bad_bytes, bad_sv)), \
+             self.assertLogs("utils.redis_helpers", level="ERROR") as cm:
+            compacted = redis_helpers.compact_ydoc_if_empty(self.project.id)
+
+        self.assertFalse(compacted)
+        self.assertTrue(any("verification failed" in line for line in cm.output))
+        self.assertEqual(self.fake_redis.get(ydoc_key(self.project.id)), raw)
+        self.assertEqual(self.fake_redis.get(ydoc_sv_key(self.project.id)), sv)
+        self.assertEqual(self.fake_redis.get(ydoc_epoch_key(self.project.id)), b"epoch-keep")
+        self.assertEqual(self.fake_redis.get(ydoc_saved_hash_key(self.project.id)), b"saved-keep")
+
+        # Also simulate drawings mismatch and non-shrinking fresh state
+        ok_drw, reason_drw = redis_helpers.verify_compacted_ydoc(
+            bad_bytes, "CORRUPTED", [{"type": "draw", "color": "#EF4444", "width": 2.0, "points": []}], len(raw)
+        )
+        self.assertFalse(ok_drw)
+        self.assertIn("drawings mismatch", reason_drw)
+
+        ok_size, reason_size = redis_helpers.verify_compacted_ydoc(raw, "important = True\n", [], len(raw))
+        self.assertFalse(ok_size)
+        self.assertIn("not smaller", reason_size)
+
+    def test_saved_hash_and_dirty_semantics_for_saved_vs_unsaved_text(self):
+        from codes import tasks
+        from utils import redis_helpers
+
+        # Saved text path: persist + compact should update saved_hash and skip DB on next run
+        raw, sv = self._build_bloated_doc(final_text="saved_var = 1\n")
+        self._seed_redis(raw, sv, epoch="epoch-saved-1", dirty=True)
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis), \
+             patch.object(tasks, "SYNC_REDIS", self.fake_redis):
+            res = persist_project_on_disconnect(self.project.id)
+
+        self.assertEqual(res["processed"], [self.project.id])
+        self.assertEqual(Code.objects.get(project=self.project).content, "saved_var = 1\n")
+        self.assertFalse(self.fake_redis.sismember(DIRTY_PROJECTS_SET, str(self.project.id)))
+        new_bytes = self.fake_redis.get(ydoc_key(self.project.id))
+        new_epoch = self.fake_redis.get(ydoc_epoch_key(self.project.id)).decode("utf-8")
+        self.assertNotEqual(new_epoch, "epoch-saved-1")
+        self.assertLess(len(new_bytes), len(raw))
+        self.assertEqual(
+            self.fake_redis.get(ydoc_saved_hash_key(self.project.id)).decode("utf-8"),
+            compute_ydoc_state_hash(new_bytes, new_epoch),
+        )
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            with self.assertNumQueries(0):
+                self.assertTrue(redis_helpers.persist_ydoc_to_db(self.project.id))
+
+        # Unsaved text path: compacting without saving leaves project dirty and saved_hash untouched
+        raw2, sv2 = self._build_bloated_doc(final_text="unsaved_var = 2\n")
+        self._seed_redis(
+            raw2,
+            sv2,
+            epoch="epoch-unsaved-1",
+            saved_hash="stale-previous-hash",
+            dirty=True,
+        )
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            self.assertTrue(redis_helpers.compact_ydoc_if_empty(self.project.id))
+
+        self.assertTrue(self.fake_redis.sismember(DIRTY_PROJECTS_SET, str(self.project.id)))
+        self.assertEqual(
+            self.fake_redis.get(ydoc_saved_hash_key(self.project.id)).decode("utf-8"),
+            "stale-previous-hash",
+        )
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            self.assertTrue(redis_helpers.persist_ydoc_to_db(self.project.id))
+        self.assertEqual(Code.objects.get(project=self.project).content, "unsaved_var = 2\n")
+
+        # Edit landing between persist and compact stays dirty for next snapshot
+        raw3, sv3 = self._build_bloated_doc(final_text="before_late = 3\n")
+        raw3_late, sv3_late = self._build_bloated_doc(final_text="after_late = 4\n")
+        self._seed_redis(raw3, sv3, epoch="epoch-late-1", dirty=True)
+
+        real_persist = redis_helpers.persist_ydoc_to_db
+
+        def persist_then_mutate(pid):
+            ok = real_persist(pid)
+            self.fake_redis.set(ydoc_key(pid), raw3_late, ex=YDOC_TTL_SECONDS)
+            self.fake_redis.set(ydoc_sv_key(pid), sv3_late, ex=YDOC_TTL_SECONDS)
+            return ok
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis), \
+             patch.object(tasks, "SYNC_REDIS", self.fake_redis), \
+             patch("codes.tasks.persist_ydoc_to_db", side_effect=persist_then_mutate):
+            persist_project_on_disconnect(self.project.id)
+
+        self.assertTrue(self.fake_redis.sismember(DIRTY_PROJECTS_SET, str(self.project.id)))
+        self.assertEqual(Code.objects.get(project=self.project).content, "before_late = 3\n")
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            self.assertTrue(redis_helpers.persist_ydoc_to_db(self.project.id))
+        self.assertEqual(Code.objects.get(project=self.project).content, "after_late = 4\n")
+
+    def test_over_cap_bloated_state_rescued_and_persisted_in_same_job(self):
+        from codes import tasks
+        from utils import redis_helpers
+
+        expected_text = "print('rescued from >70KB')\n"
+        expected_drawings = [{
+            "type": "draw",
+            "color": "#EF4444",
+            "width": 2.0,
+            "points": [{"x": 1.0, "y": 2.0}, {"x": 20.0, "y": 40.0}],
+        }]
+        # Bloated doc over 70 KB cap with small visible content
+        raw, sv = self._build_bloated_doc(
+            final_text=expected_text,
+            final_drawings=expected_drawings,
+            include_live_partials=True,
+            churn_rounds=5200,
+        )
+        self.assertGreater(len(raw), settings.MAX_MESSAGE_SIZE)
+        self._seed_redis(raw, sv, epoch="epoch-over-cap", dirty=True)
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis), \
+             patch.object(tasks, "SYNC_REDIS", self.fake_redis):
+            res = persist_project_on_disconnect(self.project.id)
+
+        self.assertEqual(res["processed"], [self.project.id])
+        new_bytes = self.fake_redis.get(ydoc_key(self.project.id))
+        new_epoch = self.fake_redis.get(ydoc_epoch_key(self.project.id)).decode("utf-8")
+        self.assertLess(len(new_bytes), 1024)
+        self.assertNotEqual(new_epoch, "epoch-over-cap")
+        self.assertEqual(Code.objects.get(project=self.project).content, expected_text)
+        self.assertFalse(self.fake_redis.sismember(DIRTY_PROJECTS_SET, str(self.project.id)))
+        self.assertEqual(
+            self.fake_redis.get(ydoc_saved_hash_key(self.project.id)).decode("utf-8"),
+            compute_ydoc_state_hash(new_bytes, new_epoch),
+        )
+
+        check_doc = Y.YDoc()
+        Y.apply_update(check_doc, new_bytes)
+        self.assertEqual(str(check_doc.get_text("codetext")), expected_text)
+        self.assertEqual(list(check_doc.get_array("drawings")), expected_drawings)
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            with self.assertNumQueries(0):
+                self.assertTrue(redis_helpers.persist_ydoc_to_db(self.project.id))
+
+        # Genuinely >70 KB visible content should stay untouched
+        other_project = Project.objects.create(project_name="Genuinely Large", group=self.group)
+        huge_doc = Y.YDoc(client_id=77)
+        with huge_doc.begin_transaction() as txn:
+            huge_doc.get_text("codetext").extend(txn, "z" * (settings.MAX_MESSAGE_SIZE + 500))
+        huge_bytes = Y.encode_state_as_update(huge_doc)
+        huge_sv = Y.encode_state_vector(huge_doc)
+        self.fake_redis.set(ydoc_key(other_project.id), huge_bytes, ex=YDOC_TTL_SECONDS)
+        self.fake_redis.set(ydoc_sv_key(other_project.id), huge_sv, ex=YDOC_TTL_SECONDS)
+        self.fake_redis.set(ydoc_epoch_key(other_project.id), b"epoch-huge", ex=YDOC_TTL_SECONDS)
+        self.fake_redis.sadd(DIRTY_PROJECTS_SET, str(other_project.id))
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis), \
+             patch.object(tasks, "SYNC_REDIS", self.fake_redis):
+            persist_project_on_disconnect(other_project.id)
+
+        self.assertEqual(self.fake_redis.get(ydoc_epoch_key(other_project.id)), b"epoch-huge")
+        self.assertEqual(self.fake_redis.get(ydoc_key(other_project.id)), huge_bytes)
+        self.assertFalse(Code.objects.filter(project=other_project).exists())
+
+    def test_candidate_based_threshold_for_drawing_heavy_docs_and_8kb_savings(self):
+        from utils import redis_helpers
+
+        self.assertTrue(redis_helpers.is_compaction_worthwhile(30 * 1024, 20 * 1024))
+        self.assertFalse(redis_helpers.is_compaction_worthwhile(24 * 1024, 17 * 1024))
+        self.assertTrue(redis_helpers.is_compaction_worthwhile(40 * 1024, 32 * 1024))
+        self.assertFalse(redis_helpers.is_compaction_worthwhile(20 * 1024, 20 * 1024))
+
+        # Clean drawing-heavy doc (>16 KB, no bloat) stays untouched
+        heavy_drawings = [
+            {
+                "type": "draw",
+                "color": "#EF4444",
+                "width": 2.0,
+                "points": [{"x": float(i * 10 + j), "y": float(j * 2 + 0.5)} for j in range(60)],
+            }
+            for i in range(28)
+        ]
+        clean_doc = Y.YDoc(client_id=50)
+        with clean_doc.begin_transaction() as txn:
+            clean_doc.get_text("codetext").extend(txn, "print('clean drawings')\n")
+            clean_doc.get_array("drawings").extend(txn, heavy_drawings)
+        clean_bytes = Y.encode_state_as_update(clean_doc)
+        clean_sv = Y.encode_state_vector(clean_doc)
+        self.assertGreater(len(clean_bytes), COMPACT_EMPTY_MIN_BYTES)
+        self._seed_redis(clean_bytes, clean_sv, epoch="epoch-clean-draw")
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            self.assertFalse(redis_helpers.compact_ydoc_if_empty(self.project.id))
+        self.assertEqual(self.fake_redis.get(ydoc_epoch_key(self.project.id)), b"epoch-clean-draw")
+
+        # Bloated drawing-heavy doc where JSON size would look large, but binary candidate saves >= 8 KB
+        import json as _json
+        bloated_bytes, bloated_sv = self._build_bloated_doc(
+            final_text="print('bloated drawings')\n",
+            final_drawings=heavy_drawings[:14],
+            churn_rounds=1000,
+        )
+        drawings_json_bytes = len(_json.dumps(heavy_drawings[:14], separators=(",", ":")).encode("utf-8"))
+        self.assertGreater(2 * drawings_json_bytes, len(bloated_bytes))
+        self._seed_redis(bloated_bytes, bloated_sv, epoch="epoch-bloated-draw")
+
+        with patch.object(redis_helpers, "SYNC_REDIS", self.fake_redis):
+            compacted = redis_helpers.compact_ydoc_if_empty(self.project.id)
+        self.assertTrue(compacted)
+        self.assertGreaterEqual(len(bloated_bytes) - len(compacted["new_bytes"]), 8 * 1024)
+        self.assertNotEqual(self.fake_redis.get(ydoc_epoch_key(self.project.id)), b"epoch-bloated-draw")

@@ -45,6 +45,7 @@ import {
   base64ToUint8,
   isEmptyYjsUpdate,
   mergePendingUpdates,
+  getEffectiveYDocByteLength,
   isJwtExpiringSoon,
   applyTextReplacement,
   reconcileServerSync,
@@ -55,6 +56,8 @@ const MAX_RECONNECT_ATTEMPTS = 12;
 const MAX_PENDING_QUEUE = 200;
 const PING_INTERVAL_MS = 5000;
 const PONG_TIMEOUT_MS = 15000;
+const TYPING_FLUSH_MS = 50;
+const AWARENESS_THROTTLE_MS = 50;
 const MAX_DOC_BYTES = 70 * 1024;
 const WARN_DOC_BYTES = 60 * 1024;
 
@@ -290,7 +293,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
   // CUSTOM HOOKS
   const runner = usePyRunner();
   const voice = useVoiceChat(wsRef, myUserId);
-  const canvas = useSharedCanvas(ydocRef, isConnected, isSynced, docRevision);
+  const canvas = useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, docRevision);
   const pyEditor = usePythonEditor(editorViewRef);
 
   runnerRef.current = runner;
@@ -531,7 +534,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         // If user edited back under 70 KB, request a state-vector sync so rejected edits aren't missed
         let recoveredFromSizeLimit = false;
         if (sizeLimitBlockedRef.current) {
-          const encodedBytes = Y.encodeStateAsUpdate(ydoc).byteLength;
+          const encodedBytes = getEffectiveYDocByteLength(ydoc, WARN_DOC_BYTES);
           if (encodedBytes <= MAX_DOC_BYTES) {
             sizeLimitBlockedRef.current = false;
             recoveredFromSizeLimit = true;
@@ -568,13 +571,12 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
             flushTimerRef.current = setTimeout(() => {
               flushTimerRef.current = null;
               flushUpdates();
-            }, 200);
+            }, TYPING_FLUSH_MS);
           }
         }
       };
 
-      const awarenessHandler = ({ added, updated, removed }, origin) => {
-        if (origin !== 'local') return;
+      const awarenessHandler = ({ added, updated, removed }) => {
         const ws = wsRef.current;
         if (!ws || ws.readyState !== WebSocket.OPEN) return;
         const clients = [...added, ...updated, ...removed];
@@ -586,14 +588,18 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
           // Ignore transient send errors on awareness
         }
       };
-      const throttledAwarenessHandler = throttle(awarenessHandler, 200, { leading: true, trailing: true });
+      const throttledAwarenessHandler = throttle(awarenessHandler, AWARENESS_THROTTLE_MS, { leading: true, trailing: true });
+      const handleAwarenessUpdate = (changes, origin) => {
+        if (origin !== 'local') return;
+        throttledAwarenessHandler(changes);
+      };
 
       ydoc.on('update', updateHandler);
-      awareness.on('update', throttledAwarenessHandler);
+      awareness.on('update', handleAwarenessUpdate);
 
       return () => {
         ydoc.off('update', updateHandler);
-        awareness.off('update', throttledAwarenessHandler);
+        awareness.off('update', handleAwarenessUpdate);
         throttledAwarenessHandler.cancel();
         if (flushTimerRef.current) {
           clearTimeout(flushTimerRef.current);
@@ -1046,7 +1052,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
 
             case 'awareness':
               setTimeout(() => {
-                if (!isSyncedRef.current || !awarenessRef.current) return;
+                if (isUnmountingRef.current || !isSyncedRef.current || !awarenessRef.current) return;
                 try {
                   const awarenessUpdate = base64ToUint8(data.update_b64);
                   applyAwarenessUpdate(awarenessRef.current, awarenessUpdate, 'remote');
@@ -1057,17 +1063,20 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
               break;
 
             case 'remove_awareness': {
-              const awareness = awarenessRef.current;
-              if (!awareness) break;
               const uid = data.user_id;
-              const clientsToRemove = [];
-              awareness.getStates().forEach((state, clientID) => {
-                if (state.user && state.user.id === uid) clientsToRemove.push(clientID);
-              });
-              if (clientsToRemove.length > 0) {
-                awareness.states = new Map([...awareness.getStates()].filter(([id]) => !clientsToRemove.includes(id)));
-                awareness.emit('change', [{ added: [], updated: [], removed: clientsToRemove }, 'remote']);
-              }
+              setTimeout(() => {
+                if (isUnmountingRef.current) return;
+                const awareness = awarenessRef.current;
+                if (!awareness) return;
+                const clientsToRemove = [];
+                awareness.getStates().forEach((state, clientID) => {
+                  if (state.user && String(state.user.id) === String(uid)) clientsToRemove.push(clientID);
+                });
+                if (clientsToRemove.length > 0) {
+                  awareness.states = new Map([...awareness.getStates()].filter(([id]) => !clientsToRemove.includes(id)));
+                  awareness.emit('change', [{ added: [], updated: [], removed: clientsToRemove }, 'remote']);
+                }
+              }, 100);
               break;
             }
 
@@ -1076,12 +1085,17 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
               if (data.users && awarenessRef.current) {
                 const me = data.users.find(u => String(u.id) === String(myUserId));
                 if (me) {
-                  awarenessRef.current.setLocalStateField("user", {
+                  const userState = {
                     id: me.id,
                     name: me.email ? me.email.split('@')[0] : 'Guest',
                     color: me.color,
                     colorLight: me.colorLight,
-                  });
+                  };
+                  if (awarenessRef.current.getLocalState() === null) {
+                    awarenessRef.current.setLocalState({ user: userState });
+                  } else {
+                    awarenessRef.current.setLocalStateField("user", userState);
+                  }
                 }
                 setConnectedUsers(data.users);
               }
@@ -1329,7 +1343,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     const checkCodeSize = () => {
       const content = ytext.toString();
       const textBytes = new Blob([content]).size;
-      const crdtBytes = Y.encodeStateAsUpdate(ydoc).byteLength;
+      const crdtBytes = getEffectiveYDocByteLength(ydoc, WARN_DOC_BYTES);
       const maxBytes = Math.max(textBytes, crdtBytes);
 
       if (maxBytes >= WARN_DOC_BYTES) {

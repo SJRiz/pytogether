@@ -2,6 +2,7 @@ from celery import shared_task
 from utils.redis_helpers import (
     persist_ydoc_to_db,
     clear_dirty_if_unchanged,
+    compact_ydoc_if_empty,
     ydoc_key,
     active_set_key,
     persist_lock_key,
@@ -10,6 +11,36 @@ from utils.redis_helpers import (
     ACTIVE_PROJECTS_SET,
 )
 from utils.daily_logger import get_and_log_daily_stats, get_today, record_system_resources_sync
+
+
+def _persist_and_maybe_compact(project_id, allow_compact=True):
+    """Persist text to DB, compact if the room is empty, and clear dirty when saved."""
+    before_bytes = SYNC_REDIS.get(ydoc_key(project_id))
+    persisted = persist_ydoc_to_db(project_id)
+
+    if persisted:
+        if allow_compact and SYNC_REDIS.hlen(active_set_key(project_id)) == 0:
+            compacted = compact_ydoc_if_empty(project_id)
+            if compacted:
+                if compacted["text_saved"]:
+                    clear_dirty_if_unchanged(project_id, compacted["new_bytes"])
+                return True
+        clear_dirty_if_unchanged(project_id, before_bytes)
+        return True
+
+    # Project missing or deleted in DB
+    if not SYNC_REDIS.exists(ydoc_key(project_id)):
+        clear_dirty_if_unchanged(project_id, before_bytes)
+        return False
+
+    # If persist skipped due to the 70 KB cap, try compacting first and saving right away
+    if allow_compact and SYNC_REDIS.hlen(active_set_key(project_id)) == 0:
+        compacted = compact_ydoc_if_empty(project_id)
+        if compacted:
+            if persist_ydoc_to_db(project_id):
+                clear_dirty_if_unchanged(project_id, compacted["new_bytes"])
+                return True
+    return False
 
 
 @shared_task(ignore_result=True)
@@ -38,9 +69,7 @@ def snapshot_dirty_projects(wait_for_locks=False):
             continue
 
         try:
-            before_bytes = SYNC_REDIS.get(ydoc_key(pid))
-            persist_ydoc_to_db(pid)
-            clear_dirty_if_unchanged(pid, before_bytes)
+            _persist_and_maybe_compact(pid, allow_compact=True)
             processed.append(pid)
         except Exception as e:
             print(f"Error persisting project {pid}: {e}")
@@ -63,9 +92,7 @@ def persist_project_on_disconnect(project_id):
     if not lock.acquire(blocking=True):
         return {"processed": [], "skipped": [project_id]}
     try:
-        before_bytes = SYNC_REDIS.get(ydoc_key(project_id))
-        persist_ydoc_to_db(project_id)
-        clear_dirty_if_unchanged(project_id, before_bytes)
+        _persist_and_maybe_compact(project_id, allow_compact=True)
         return {"processed": [project_id], "skipped": []}
     finally:
         try:
@@ -98,9 +125,9 @@ def cleanup_ghost_projects():
 
             try:
                 if SYNC_REDIS.sismember(DIRTY_PROJECTS_SET, str(pid)):
-                    before_bytes = SYNC_REDIS.get(ydoc_key(pid))
-                    persist_ydoc_to_db(pid)
-                    clear_dirty_if_unchanged(pid, before_bytes)
+                    _persist_and_maybe_compact(pid, allow_compact=True)
+                elif SYNC_REDIS.hlen(active_set_key(pid)) == 0:
+                    compact_ydoc_if_empty(pid)
                 if SYNC_REDIS.hlen(active_set_key(pid)) == 0:
                     SYNC_REDIS.srem(ACTIVE_PROJECTS_SET, str(pid))
                 cleaned_ghosts.append(pid)

@@ -36,6 +36,22 @@ export function mergePendingUpdates(updates) {
   return Y.mergeUpdates(updates);
 }
 
+// Measure GC'd byte size (local UndoManager keeps deleted items around, unlike the server YDoc)
+export function getEffectiveYDocByteLength(ydoc, gcCheckThreshold = 0) {
+  if (!ydoc) return 0;
+  const raw = Y.encodeStateAsUpdate(ydoc);
+  if (raw.byteLength < gcCheckThreshold) {
+    return raw.byteLength;
+  }
+  const probe = new Y.Doc();
+  try {
+    Y.applyUpdate(probe, raw);
+    return Y.encodeStateAsUpdate(probe).byteLength;
+  } finally {
+    probe.destroy();
+  }
+}
+
 export function isJwtExpiringSoon(token, skewSeconds = 120, nowMs = Date.now()) {
   if (!token || typeof token !== 'string') return true;
   const parts = token.split('.');

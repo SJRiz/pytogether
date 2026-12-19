@@ -6,6 +6,7 @@ import {
   base64ToUint8,
   isEmptyYjsUpdate,
   mergePendingUpdates,
+  getEffectiveYDocByteLength,
   isJwtExpiringSoon,
   applyTextReplacement,
   reconcileServerSync,
@@ -165,4 +166,31 @@ test('mergePendingUpdates collapses multiple updates cleanly', () => {
   const target = new Y.Doc();
   Y.applyUpdate(target, merged);
   assert.equal(target.getText('codetext').toString(), 'def f():\n    return 1\n');
+});
+
+test('getEffectiveYDocByteLength reflects server GC size after deleting drawings under UndoManager', () => {
+  const doc = new Y.Doc();
+  const ydrawings = doc.getArray('drawings');
+  const um = new Y.UndoManager(ydrawings);
+
+  try {
+    for (let s = 0; s < 10; s++) {
+      const pts = Array.from({ length: 80 }, (_, i) => ({ x: i * 4, y: s * 15 }));
+      ydrawings.push([{ type: 'draw', color: '#EF4444', width: 2, points: pts }]);
+      um.stopCapturing();
+    }
+    const before = getEffectiveYDocByteLength(doc, 0);
+    assert.ok(before > 5000);
+
+    ydrawings.delete(0, ydrawings.length);
+    um.stopCapturing();
+
+    // Raw local doc retains UndoManager items (>5KB), while effective GC size drops to <100B
+    assert.ok(Y.encodeStateAsUpdate(doc).byteLength > 5000);
+    const after = getEffectiveYDocByteLength(doc, 1000);
+    assert.ok(after < 100, `expected effective GC size <100B, got ${after}`);
+  } finally {
+    um.destroy();
+    doc.destroy();
+  }
 });

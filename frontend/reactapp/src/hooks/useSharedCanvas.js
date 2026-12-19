@@ -1,7 +1,108 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import * as Y from 'yjs';
+import {
+  roundPoint,
+  appendDecimatedPoint,
+  finalizeDecimatedPoints,
+  computeEraseMutations,
+  prepareStrokeForCommit,
+} from "../utils/strokeOptimization.js";
 
-export function useSharedCanvas(ydocRef, isConnected, isSynced, docRevision = 0) {
+export const LIVE_STROKE_INTERVAL_MS = 50;
+const HIGHLIGHT_COLOR = 'rgba(255, 255, 0, 0.15)';
+const REMOTE_ERASE_INDICATOR_COLOR = 'rgba(255, 255, 255, 0.35)';
+
+function traceStrokePath(ctx, points, scrollLeft, scrollTop) {
+  ctx.beginPath();
+  const first = points[0];
+  ctx.moveTo(first.x - scrollLeft, first.y - scrollTop);
+
+  for (let i = 1; i < points.length; i++) {
+    const p = points[i];
+    ctx.lineTo(p.x - scrollLeft, p.y - scrollTop);
+  }
+}
+
+export function renderCanvasStrokes(ctx, {
+  drawings,
+  showDrawings,
+  awareness,
+  isDrawing,
+  currentPath,
+  drawingMode,
+  drawColor,
+  scrollLeft = 0,
+  scrollTop = 0,
+}) {
+  if (!ctx) return;
+
+  ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+
+  if (!showDrawings) return;
+
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // Committed strokes from Y.Doc
+  drawings.forEach(path => {
+    if (!path || !Array.isArray(path.points) || path.points.length < 2) return;
+
+    traceStrokePath(ctx, path.points, scrollLeft, scrollTop);
+    ctx.strokeStyle = path.type === 'erase' ? '#000000' : path.color;
+    ctx.lineWidth = path.width;
+    ctx.globalCompositeOperation = path.type === 'erase' ? 'destination-out' : 'source-over';
+    ctx.stroke();
+    ctx.closePath();
+  });
+
+  // Reset composite so previews draw normally
+  ctx.globalCompositeOperation = 'source-over';
+
+  // Remote in-progress strokes from awareness
+  if (awareness) {
+    awareness.getStates().forEach((state, clientID) => {
+      if (clientID === awareness.clientID) return;
+      const stroke = state?.liveStroke;
+      if (!stroke || !Array.isArray(stroke.points) || stroke.points.length < 2) return;
+
+      traceStrokePath(ctx, stroke.points, scrollLeft, scrollTop);
+      if (stroke.type === 'erase') {
+        ctx.strokeStyle = REMOTE_ERASE_INDICATOR_COLOR;
+        ctx.lineWidth = 20;
+      } else if (stroke.type === 'highlight') {
+        ctx.strokeStyle = HIGHLIGHT_COLOR;
+        ctx.lineWidth = stroke.width || 20;
+      } else {
+        ctx.strokeStyle = stroke.color;
+        ctx.lineWidth = stroke.width || 2;
+      }
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.stroke();
+      ctx.closePath();
+    });
+  }
+
+  // Local in-progress stroke so it doesn't disappear during redraws
+  if (isDrawing && currentPath.length >= 2) {
+    // For eraser, only show a short trailing indicator (last 30 points)
+    const points = drawingMode === 'erase'
+      ? currentPath.slice(-30)
+      : currentPath;
+
+    if (points.length >= 2) {
+      traceStrokePath(ctx, points, scrollLeft, scrollTop);
+      ctx.lineWidth = drawingMode === 'erase' ? 20 : drawingMode === 'highlight' ? 20 : 2;
+      if (drawingMode === 'erase') ctx.strokeStyle = '#000000';
+      else if (drawingMode === 'highlight') ctx.strokeStyle = HIGHLIGHT_COLOR;
+      else ctx.strokeStyle = drawColor;
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.stroke();
+      ctx.closePath();
+    }
+  }
+}
+
+export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, docRevision = 0) {
   const [drawingMode, setDrawingMode] = useState('none');
   const [drawColor, setDrawColor] = useState('#EF4444');
   const [showDrawings, setShowDrawings] = useState(true);
@@ -11,22 +112,33 @@ export function useSharedCanvas(ydocRef, isConnected, isSynced, docRevision = 0)
   const containerRef = useRef(null);
   const ctxRef = useRef(null);
   const scrollerRef = useRef(null);
-  
+
   const ydrawingsRef = useRef(null);
   const drawingUndoManagerRef = useRef(null);
   const isDrawingRef = useRef(false);
   const currentPathRef = useRef([]);
+  const lastRawDocPointRef = useRef(null);
   const lastDrawPointRef = useRef(null);
   const flushIntervalRef = useRef(null);
-  const liveStrokeIdRef = useRef(null);
+
+  const clearLiveStroke = useCallback(() => {
+    if (flushIntervalRef.current) {
+      clearInterval(flushIntervalRef.current);
+      flushIntervalRef.current = null;
+    }
+    const awareness = awarenessRef?.current;
+    if (awareness?.getLocalState()?.liveStroke != null) {
+      awareness.setLocalStateField('liveStroke', null);
+    }
+  }, [awarenessRef]);
 
   // Initialize Y.js drawings (kept alive across transient socket disconnects)
   useEffect(() => {
     if (!ydocRef.current || !isSynced) return;
-    
+
     const ydrawings = ydocRef.current.getArray('drawings');
     ydrawingsRef.current = ydrawings;
-    
+
     drawingUndoManagerRef.current = new Y.UndoManager(ydrawings);
 
     const observer = () => setDrawings(ydrawings.toArray());
@@ -35,93 +147,97 @@ export function useSharedCanvas(ydocRef, isConnected, isSynced, docRevision = 0)
 
     return () => {
       ydrawings.unobserve(observer);
-      if (drawingUndoManagerRef.current) drawingUndoManagerRef.current.destroy();
+      if (drawingUndoManagerRef.current) {
+        drawingUndoManagerRef.current.destroy();
+        drawingUndoManagerRef.current = null;
+      }
     };
   }, [ydocRef, isSynced, docRevision]);
 
-  // Clean up live stroke interval on unmount
-  useEffect(() => {
-    return () => {
-      if (flushIntervalRef.current) clearInterval(flushIntervalRef.current);
-    };
-  }, []);
-
   // Redraw logic
   const redrawAll = useCallback(() => {
-    // Defines ctx at the very top level of the function to avoid ReferenceErrors
-    const ctx = ctxRef.current;
-    if (!ctx) return;
-
     const scroller = scrollerRef.current;
-    const scrollTop = scroller ? scroller.scrollTop : 0;
-    const scrollLeft = scroller ? scroller.scrollLeft : 0;
-
-    // Clear the entire canvas
-    ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
-    
-    if (!showDrawings) return;
-
-    drawings.forEach(path => {
-      if (path.points.length < 2) return;
-      
-      ctx.beginPath();
-      
-      const first = path.points[0];
-      ctx.moveTo(first.x - scrollLeft, first.y - scrollTop);
-
-      for (let i = 1; i < path.points.length; i++) {
-        const p = path.points[i];
-        ctx.lineTo(p.x - scrollLeft, p.y - scrollTop);
-      }
-      
-      ctx.strokeStyle = path.type === 'erase' ? '#000000' : path.color;
-      ctx.lineWidth = path.width;
-      ctx.globalCompositeOperation = path.type === 'erase' ? 'destination-out' : 'source-over';
-      ctx.stroke();
-      ctx.closePath();
+    renderCanvasStrokes(ctxRef.current, {
+      drawings,
+      showDrawings,
+      awareness: awarenessRef?.current || null,
+      isDrawing: isDrawingRef.current,
+      currentPath: currentPathRef.current,
+      drawingMode,
+      drawColor,
+      scrollLeft: scroller ? scroller.scrollLeft : 0,
+      scrollTop: scroller ? scroller.scrollTop : 0,
     });
+  }, [drawings, showDrawings, drawingMode, drawColor, awarenessRef]);
 
-    // Reset composite so the local in-progress indicator draws normally
-    ctx.globalCompositeOperation = 'source-over';
+  const redrawAllRef = useRef(redrawAll);
+  redrawAllRef.current = redrawAll;
 
-    // Draw the local in-progress stroke so it doesn't disappear during Y.js redraws
-    if (isDrawingRef.current && currentPathRef.current.length >= 2) {
-      // For eraser, only show a short trailing indicator (last 30 points)
-      const points = drawingMode === 'erase'
-        ? currentPathRef.current.slice(-30)
-        : currentPathRef.current;
+  // Listen for remote live strokes (ref avoids stale redrawAll closures)
+  useEffect(() => {
+    const awareness = awarenessRef?.current;
+    if (!awareness || !isSynced) return;
 
-      if (points.length >= 2) {
-        ctx.beginPath();
-        ctx.moveTo(points[0].x - scrollLeft, points[0].y - scrollTop);
-        for (let i = 1; i < points.length; i++) {
-          ctx.lineTo(points[i].x - scrollLeft, points[i].y - scrollTop);
+    const handleAwarenessChange = (_changes, origin) => {
+      if (origin === 'local') return;
+      redrawAllRef.current();
+    };
+
+    awareness.on('change', handleAwarenessChange);
+    redrawAllRef.current();
+
+    return () => {
+      awareness.off('change', handleAwarenessChange);
+      if (isDrawingRef.current) {
+        isDrawingRef.current = false;
+        currentPathRef.current = [];
+        lastRawDocPointRef.current = null;
+        lastDrawPointRef.current = null;
+        if (flushIntervalRef.current) {
+          clearInterval(flushIntervalRef.current);
+          flushIntervalRef.current = null;
         }
-        ctx.lineWidth = drawingMode === 'erase' ? 20 : drawingMode === 'highlight' ? 20 : 2;
-        if (drawingMode === 'erase') ctx.strokeStyle = '#000000';
-        else if (drawingMode === 'highlight') ctx.strokeStyle = 'rgba(255, 255, 0, 0.15)';
-        else ctx.strokeStyle = drawColor;
-        ctx.globalCompositeOperation = 'source-over';
-        ctx.stroke();
-        ctx.closePath();
       }
+    };
+  }, [awarenessRef, isSynced, docRevision]);
+
+  // Cancel in-progress stroke if drawing mode changes or drawings are hidden
+  useEffect(() => {
+    if (isDrawingRef.current) {
+      isDrawingRef.current = false;
+      currentPathRef.current = [];
+      lastRawDocPointRef.current = null;
+      lastDrawPointRef.current = null;
+      clearLiveStroke();
+      redrawAllRef.current();
     }
-  }, [drawings, showDrawings, drawingMode, drawColor]);
+  }, [drawingMode, showDrawings, clearLiveStroke]);
+
+  // Clean up live stroke on unmount
+  useEffect(() => {
+    return () => {
+      isDrawingRef.current = false;
+      currentPathRef.current = [];
+      lastRawDocPointRef.current = null;
+      lastDrawPointRef.current = null;
+      clearLiveStroke();
+    };
+  }, [clearLiveStroke]);
 
   useEffect(() => {
-  if (!isSynced) return;
-  const canvas = canvasRef.current;
-  const container = containerRef.current;
-  if (!canvas || !container) return;
+    if (!isSynced) return;
+    const canvas = canvasRef.current;
+    const container = containerRef.current;
+    if (!canvas || !container) return;
 
-  // Force the ResizeObserver to pick up the real dimensions
-  const { width, height } = container.getBoundingClientRect();
-  if (width > 0 && height > 0) {
-    canvas.width = width;
-    canvas.height = height;
-    redrawAll();
-  }
-}, [isSynced]);
+    // Force the ResizeObserver to pick up the real dimensions
+    const { width, height } = container.getBoundingClientRect();
+    if (width > 0 && height > 0) {
+      canvas.width = width;
+      canvas.height = height;
+      redrawAllRef.current();
+    }
+  }, [isSynced]);
 
   // Attach Resize & Scroll Listeners
   useEffect(() => {
@@ -139,18 +255,18 @@ export function useSharedCanvas(ydocRef, isConnected, isSynced, docRevision = 0)
       canvas.height = height;
       redrawAll();
     });
-    
+
     resizeObserver.observe(container);
-    
+
     // Polling for CodeMirror scroller to attach scroll listener
     const findScroller = setInterval(() => {
-        const scroller = container.querySelector('.cm-scroller');
-        if (scroller) {
-            scrollerRef.current = scroller;
-            scroller.addEventListener('scroll', redrawAll);
-            redrawAll(); // Trigger immediate redraw once scroller is found
-            clearInterval(findScroller);
-        }
+      const scroller = container.querySelector('.cm-scroller');
+      if (scroller) {
+        scrollerRef.current = scroller;
+        scroller.addEventListener('scroll', redrawAll);
+        redrawAll(); // Trigger immediate redraw once scroller is found
+        clearInterval(findScroller);
+      }
     }, 100);
 
     // Initial redraw to ensure visibility
@@ -164,8 +280,8 @@ export function useSharedCanvas(ydocRef, isConnected, isSynced, docRevision = 0)
   }, [redrawAll]);
 
   // Ensure we redraw whenever drawings data changes
-  useEffect(() => { 
-      redrawAll(); 
+  useEffect(() => {
+    redrawAll();
   }, [drawings, showDrawings, redrawAll]);
 
   // Mouse Handlers
@@ -174,66 +290,83 @@ export function useSharedCanvas(ydocRef, isConnected, isSynced, docRevision = 0)
     const scroller = scrollerRef.current;
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
-    return { 
-        x, 
-        y, 
-        docX: x + (scroller?.scrollLeft || 0), 
-        docY: y + (scroller?.scrollTop || 0) 
+    return {
+      x,
+      y,
+      docX: x + (scroller?.scrollLeft || 0),
+      docY: y + (scroller?.scrollTop || 0)
     };
   };
 
   const startDrawing = (e) => {
     if (drawingMode === 'none') return;
-    isDrawingRef.current = true;
-    const { x, y, docX, docY } = getCoords(e);
-    currentPathRef.current = [{ x: docX, y: docY }];
-    lastDrawPointRef.current = { x, y };
-    liveStrokeIdRef.current = `live_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-
     const ctx = ctxRef.current;
     if (!ctx) return;
 
-    ctx.lineWidth = drawingMode === 'erase' ? 20 : 2;
-    if(drawingMode === 'highlight') { ctx.lineWidth = 20; ctx.strokeStyle = 'rgba(255, 255, 0, 0.15)'; }
-    else if(drawingMode === 'erase') { ctx.strokeStyle = '#000000'; }
-    else { ctx.strokeStyle = drawColor; }
+    if (flushIntervalRef.current) {
+      clearInterval(flushIntervalRef.current);
+      flushIntervalRef.current = null;
+    }
+
+    isDrawingRef.current = true;
+    const { x, y, docX, docY } = getCoords(e);
+    const startPoint = roundPoint(docX, docY);
+    currentPathRef.current = [startPoint];
+    lastRawDocPointRef.current = startPoint;
+    lastDrawPointRef.current = { x, y };
+
+    const activeMode = drawingMode;
+    const activeColor = activeMode === 'highlight' ? HIGHLIGHT_COLOR : drawColor;
+    const activeWidth = activeMode === 'erase' || activeMode === 'highlight' ? 20 : 2;
+
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = activeWidth;
+    if (activeMode === 'highlight') ctx.strokeStyle = HIGHLIGHT_COLOR;
+    else if (activeMode === 'erase') ctx.strokeStyle = '#000000';
+    else ctx.strokeStyle = drawColor;
     ctx.globalCompositeOperation = 'source-over';
 
-    // Flush partial stroke to Y.js every 300ms so other users see it live
-    flushIntervalRef.current = setInterval(() => {
-      const ydrawings = ydrawingsRef.current;
-      if (currentPathRef.current.length < 2 || !ydrawings) return;
+    let lastSentLength = 0;
+    let lastSentAwareness = null;
 
-      let width = 2;
-      let color = drawColor;
-      if (drawingMode === 'erase') width = 20;
-      if (drawingMode === 'highlight') { width = 20; color = 'rgba(255, 255, 0, 0.15)'; }
+    // Broadcast partial stroke over awareness every 50ms
+    flushIntervalRef.current = setInterval(() => {
+      const awareness = awarenessRef?.current;
+      const pointCount = currentPathRef.current.length;
+      if (pointCount < 2 || !awareness) return;
+      if (pointCount === lastSentLength && awareness === lastSentAwareness) return;
+
+      lastSentLength = pointCount;
+      lastSentAwareness = awareness;
 
       const partialPath = {
-        type: drawingMode, color, width,
+        type: activeMode,
+        color: activeColor,
+        width: activeWidth,
         points: [...currentPathRef.current],
-        _liveId: liveStrokeIdRef.current
       };
 
-      ydrawings.doc.transact(() => {
-        for (let i = ydrawings.length - 1; i >= 0; i--) {
-          if (ydrawings.get(i)?._liveId === liveStrokeIdRef.current) {
-            ydrawings.delete(i, 1);
-            break;
-          }
-        }
-        ydrawings.push([partialPath]);
-      }, 'live-stroke'); // Custom origin so undo manager ignores live previews
-    }, 300);
+      awareness.setLocalStateField('liveStroke', partialPath);
+    }, LIVE_STROKE_INTERVAL_MS);
   };
 
   const draw = (e) => {
     if (!isDrawingRef.current) return;
     const { x, y, docX, docY } = getCoords(e);
-    currentPathRef.current.push({ x: docX, y: docY });
+    lastRawDocPointRef.current = roundPoint(docX, docY);
+    appendDecimatedPoint(currentPathRef.current, docX, docY);
 
     const ctx = ctxRef.current;
     if (!ctx) return;
+
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = drawingMode === 'erase' ? 20 : drawingMode === 'highlight' ? 20 : 2;
+    if (drawingMode === 'highlight') ctx.strokeStyle = HIGHLIGHT_COLOR;
+    else if (drawingMode === 'erase') ctx.strokeStyle = '#000000';
+    else ctx.strokeStyle = drawColor;
+    ctx.globalCompositeOperation = 'source-over';
 
     ctx.beginPath();
     ctx.moveTo(lastDrawPointRef.current.x, lastDrawPointRef.current.y);
@@ -246,33 +379,64 @@ export function useSharedCanvas(ydocRef, isConnected, isSynced, docRevision = 0)
     if (!isDrawingRef.current) return;
     isDrawingRef.current = false;
 
-    if (flushIntervalRef.current) {
-      clearInterval(flushIntervalRef.current);
-      flushIntervalRef.current = null;
+    clearLiveStroke();
+
+    const points = finalizeDecimatedPoints(currentPathRef.current, lastRawDocPointRef.current);
+    currentPathRef.current = [];
+    lastRawDocPointRef.current = null;
+    lastDrawPointRef.current = null;
+
+    if (points.length < 2) {
+      redrawAllRef.current();
+      return;
     }
-    
+
     let width = 2;
     let color = drawColor;
-    if(drawingMode === 'erase') width = 20;
-    if(drawingMode === 'highlight') { width = 20; color = 'rgba(255, 255, 0, 0.15)'; }
+    if (drawingMode === 'erase') width = 20;
+    if (drawingMode === 'highlight') { width = 20; color = HIGHLIGHT_COLOR; }
 
-    const newPath = { type: drawingMode, color, width, points: currentPathRef.current };
     const ydrawings = ydrawingsRef.current;
-    if (ydrawings) {
-      // Remove live stroke preview (untracked by undo manager)
-      ydrawings.doc.transact(() => {
-        for (let i = ydrawings.length - 1; i >= 0; i--) {
-          if (ydrawings.get(i)?._liveId === liveStrokeIdRef.current) {
-            ydrawings.delete(i, 1);
-            break;
-          }
+
+    if (drawingMode === 'erase') {
+      if (ydrawings) {
+        const mutations = computeEraseMutations(
+          { type: 'erase', color, width, points },
+          ydrawings.toArray()
+        );
+        if (mutations.length > 0) {
+          // Apply all cuts/deletes in one transaction so undo restores them together
+          ydrawings.doc.transact(() => {
+            for (let i = 0; i < mutations.length; i++) {
+              const { index, replacements } = mutations[i];
+              ydrawings.delete(index, 1);
+              if (replacements.length > 0) {
+                ydrawings.insert(index, replacements);
+              }
+            }
+          });
+          drawingUndoManagerRef.current?.stopCapturing();
+        } else {
+          redrawAllRef.current();
         }
-      }, 'live-stroke');
-      // Push final completed path (tracked by undo manager)
-      ydrawings.push([newPath]);
+      } else {
+        redrawAllRef.current();
+      }
+      return;
     }
-    currentPathRef.current = [];
-    liveStrokeIdRef.current = null;
+
+    const existingDrawings = ydrawings ? ydrawings.toArray() : drawings;
+    const pathsToPush = prepareStrokeForCommit(
+      { type: drawingMode, color, width, points },
+      existingDrawings
+    );
+
+    if (ydrawings && pathsToPush.length > 0) {
+      ydrawings.push(pathsToPush);
+      drawingUndoManagerRef.current?.stopCapturing();
+    } else {
+      redrawAllRef.current();
+    }
   };
 
   const clearDrawings = () => ydrawingsRef.current?.delete(0, ydrawingsRef.current.length);
@@ -292,10 +456,10 @@ export function useSharedCanvas(ydocRef, isConnected, isSynced, docRevision = 0)
     undo,
     redo,
     handlers: {
-        onMouseDown: startDrawing,
-        onMouseMove: draw,
-        onMouseUp: stopDrawing,
-        onMouseLeave: stopDrawing
+      onMouseDown: startDrawing,
+      onMouseMove: draw,
+      onMouseUp: stopDrawing,
+      onMouseLeave: stopDrawing
     }
   };
 }
