@@ -14,6 +14,9 @@ import {
   eraseIntersectsDrawings,
   splitStrokePoints,
   prepareStrokeForCommit,
+  segmentCapsuleInterval,
+  subtractEraseFromStroke,
+  computeEraseMutations,
 } from './strokeOptimization.js';
 
 test('constants match expected thresholds', () => {
@@ -338,5 +341,106 @@ test('normal draw, highlight, and single-click dot preserve expected commit/undo
   } finally {
     undoManager.destroy();
     doc.destroy();
+  }
+});
+
+test('segment-splitting eraser splits 2-point RDP line cleanly and deletes fully covered strokes', () => {
+  // 2-point horizontal line (0, 100) -> (200, 100), width 2
+  const line = { type: 'draw', color: '#EF4444', width: 2, points: [{ x: 0, y: 100 }, { x: 200, y: 100 }] };
+
+  // 1. Vertical erase right across middle (100, 50) -> (100, 150), width 20 (cut radius = 11)
+  const cutMid = subtractEraseFromStroke(line, {
+    type: 'erase', color: '#000', width: 20, points: [{ x: 100, y: 50 }, { x: 100, y: 150 }],
+  });
+  assert.equal(cutMid.length, 2);
+  assert.deepEqual(cutMid[0].points, [{ x: 0, y: 100 }, { x: 89, y: 100 }]);
+  assert.deepEqual(cutMid[1].points, [{ x: 111, y: 100 }, { x: 200, y: 100 }]);
+  assert.equal(cutMid[0].type, 'draw');
+  assert.equal(cutMid[0].color, '#EF4444');
+  assert.equal(cutMid[0].width, 2);
+
+  // 2. Re-erasing through the exact same already-erased gap (100, 50)->(100, 150) touches nothing -> 0 mutations!
+  const repeatMutations = computeEraseMutations(
+    { type: 'erase', color: '#000', width: 20, points: [{ x: 100, y: 50 }, { x: 100, y: 150 }] },
+    cutMid
+  );
+  assert.deepEqual(repeatMutations, []);
+
+  // 3. Full horizontal erase covering the entire stroke -> returns [] (delete completely)
+  const cutAll = subtractEraseFromStroke(line, {
+    type: 'erase', color: '#000', width: 20, points: [{ x: 0, y: 100 }, { x: 200, y: 100 }],
+  });
+  assert.deepEqual(cutAll, []);
+
+  // 4. Erase that misses the stroke -> returns null (untouched)
+  const miss = subtractEraseFromStroke(line, {
+    type: 'erase', color: '#000', width: 20, points: [{ x: 0, y: 120 }, { x: 200, y: 120 }],
+  });
+  assert.equal(miss, null);
+
+  // 5. segmentCapsuleInterval sanity check
+  const interval = segmentCapsuleInterval({ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 50, y: -10 }, { x: 50, y: 10 }, 10);
+  assert.ok(interval && Math.abs(interval[0] - 0.4) < 1e-6 && Math.abs(interval[1] - 0.6) < 1e-6);
+});
+
+test('computeEraseMutations shrinks YDoc storage, cleans up orphaned legacy erases, and undoes in one step', () => {
+  const clientDoc = new Y.Doc();
+  const ydrawings = clientDoc.getArray('drawings');
+  const undoManager = new Y.UndoManager(ydrawings);
+
+  try {
+    // Seed 20 curved strokes + 1 legacy erase stroke
+    for (let s = 0; s < 20; s++) {
+      const pts = Array.from({ length: 40 }, (_, i) => ({ x: i * 5, y: 50 + s * 10 + (i % 2) * 4 }));
+      ydrawings.push([{ type: 'draw', color: '#EF4444', width: 2, points: pts }]);
+      undoManager.stopCapturing();
+    }
+    ydrawings.push([{ type: 'erase', color: '#000', width: 20, points: [{ x: 10, y: 10 }, { x: 20, y: 10 }] }]);
+    undoManager.stopCapturing();
+
+    const measureServerBytes = () => {
+      const srv = new Y.Doc();
+      Y.applyUpdate(srv, Y.encodeStateAsUpdate(clientDoc));
+      const len = Y.encodeStateAsUpdate(srv).byteLength;
+      srv.destroy();
+      return len;
+    };
+
+    const bytesBefore = measureServerBytes();
+    assert.ok(bytesBefore > 10000, `expected >10KB before erase, got ${bytesBefore}`);
+
+    // Big scrubbing erase sweeping over all 20 strokes
+    const scrubPoints = [];
+    for (let y = 45; y <= 255; y += 15) {
+      scrubPoints.push({ x: 0, y }, { x: 200, y });
+    }
+    const mutations = computeEraseMutations(
+      { type: 'erase', color: '#000', width: 20, points: scrubPoints },
+      ydrawings.toArray()
+    );
+    assert.ok(mutations.length >= 20);
+
+    clientDoc.transact(() => {
+      for (const { index, replacements } of mutations) {
+        ydrawings.delete(index, 1);
+        if (replacements.length > 0) ydrawings.insert(index, replacements);
+      }
+    });
+    undoManager.stopCapturing();
+
+    // All 20 strokes + orphaned legacy erase gone, zero new erase paths stored, server bytes collapsed!
+    assert.equal(ydrawings.length, 0);
+    assert.equal(ydrawings.toArray().some((d) => d.type === 'erase'), false);
+    const bytesAfter = measureServerBytes();
+    assert.ok(bytesAfter < 100, `expected server bytes <100 after full erase, got ${bytesAfter}`);
+
+    // Undo restores all strokes in ONE step; redo erases them all again in ONE step!
+    undoManager.undo();
+    assert.equal(ydrawings.length, 21);
+    undoManager.redo();
+    assert.equal(ydrawings.length, 0);
+  } finally {
+    undoManager.destroy();
+    clientDoc.destroy();
   }
 });

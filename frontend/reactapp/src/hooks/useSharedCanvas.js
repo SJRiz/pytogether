@@ -4,6 +4,7 @@ import {
   roundPoint,
   appendDecimatedPoint,
   finalizeDecimatedPoints,
+  computeEraseMutations,
   prepareStrokeForCommit,
 } from "../utils/strokeOptimization.js";
 
@@ -396,6 +397,35 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
     if (drawingMode === 'highlight') { width = 20; color = HIGHLIGHT_COLOR; }
 
     const ydrawings = ydrawingsRef.current;
+
+    if (drawingMode === 'erase') {
+      if (ydrawings) {
+        const mutations = computeEraseMutations(
+          { type: 'erase', color, width, points },
+          ydrawings.toArray()
+        );
+        if (mutations.length > 0) {
+          // Delete fully erased strokes and replace partially erased ones in one transaction (one undo step)
+          ydrawings.doc.transact(() => {
+            for (let i = 0; i < mutations.length; i++) {
+              const { index, replacements } = mutations[i];
+              ydrawings.delete(index, 1);
+              if (replacements.length > 0) {
+                ydrawings.insert(index, replacements);
+              }
+            }
+          });
+          drawingUndoManagerRef.current?.stopCapturing();
+        } else {
+          // No ink touched — clear temporary local erase indicator without touching the YDoc
+          redrawAllRef.current();
+        }
+      } else {
+        redrawAllRef.current();
+      }
+      return;
+    }
+
     const existingDrawings = ydrawings ? ydrawings.toArray() : drawings;
     const pathsToPush = prepareStrokeForCommit(
       { type: drawingMode, color, width, points },
@@ -407,7 +437,7 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
       ydrawings.push(pathsToPush);
       drawingUndoManagerRef.current?.stopCapturing();
     } else {
-      // Clear local in-progress preview (e.g. discarded no-op erase stroke) without touching the YDoc
+      // Clear local in-progress preview without touching the YDoc
       redrawAllRef.current();
     }
   };

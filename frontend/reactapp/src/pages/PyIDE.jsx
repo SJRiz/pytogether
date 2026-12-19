@@ -44,6 +44,7 @@ import {
   base64ToUint8,
   isEmptyYjsUpdate,
   mergePendingUpdates,
+  getEffectiveYDocByteLength,
   isJwtExpiringSoon,
   applyTextReplacement,
   reconcileServerSync,
@@ -501,7 +502,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         // If user edited back under 70 KB, request a state-vector sync so rejected edits aren't missed
         let recoveredFromSizeLimit = false;
         if (sizeLimitBlockedRef.current) {
-          const encodedBytes = Y.encodeStateAsUpdate(ydoc).byteLength;
+          const encodedBytes = getEffectiveYDocByteLength(ydoc, WARN_DOC_BYTES);
           if (encodedBytes <= MAX_DOC_BYTES) {
             sizeLimitBlockedRef.current = false;
             recoveredFromSizeLimit = true;
@@ -1310,7 +1311,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     const checkCodeSize = () => {
       const content = ytext.toString();
       const textBytes = new Blob([content]).size;
-      const crdtBytes = Y.encodeStateAsUpdate(ydoc).byteLength;
+      const crdtBytes = getEffectiveYDocByteLength(ydoc, WARN_DOC_BYTES);
       const maxBytes = Math.max(textBytes, crdtBytes);
 
       if (maxBytes >= WARN_DOC_BYTES) {

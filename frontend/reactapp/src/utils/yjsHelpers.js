@@ -36,6 +36,23 @@ export function mergePendingUpdates(updates) {
   return Y.mergeUpdates(updates);
 }
 
+// Measure GC'd byte length matching server Redis state (client UndoManager disables GC on tracked types).
+// Fast-paths below `gcCheckThreshold` so normal edits allocate no temporary Y.Doc.
+export function getEffectiveYDocByteLength(ydoc, gcCheckThreshold = 0) {
+  if (!ydoc) return 0;
+  const raw = Y.encodeStateAsUpdate(ydoc);
+  if (raw.byteLength < gcCheckThreshold) {
+    return raw.byteLength;
+  }
+  const probe = new Y.Doc();
+  try {
+    Y.applyUpdate(probe, raw);
+    return Y.encodeStateAsUpdate(probe).byteLength;
+  } finally {
+    probe.destroy();
+  }
+}
+
 export function isJwtExpiringSoon(token, skewSeconds = 120, nowMs = Date.now()) {
   if (!token || typeof token !== 'string') return true;
   const parts = token.split('.');
