@@ -1,40 +1,63 @@
-// Pure shell UI state machine — no React, unit-testable in Node.
-// Decoupled from Console: Console owns consoleOutput; Shell owns this.
 export const TRANSCRIPT_CAP = 500;
 export const HISTORY_CAP = 200;
 export const EOF_SENTINEL = "\x04__PYTOGETHER_EOF__";
 
 export function createShellState() {
   return {
-    transcript: [], // { id, type: 'shell_input'|'output'|'error'|'system'|'input_prompt'|'input', text }
-    buffer: "", // incomplete multi-line block being accumulated
+    transcript: [],
+    buffer: "",
     history: [],
-    historyIndex: null, // null = editing fresh line
+    historyIndex: null,
     draft: "",
-    busy: false, // chunk currently executing
-    waitingForInput: false, // input() inside chunk; input bar acts as answer field
+    busy: false,
+    waitingForInput: false,
   };
 }
 
 let nextId = 1;
+const MAX_LINES_PER_ENTRY = 40;
+
+function splitLargeOutput(text) {
+  let newlineCount = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) newlineCount++;
+  }
+  if (newlineCount <= MAX_LINES_PER_ENTRY) return [text];
+
+  const chunks = [];
+  let start = 0;
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) {
+      count++;
+      if (count >= MAX_LINES_PER_ENTRY) {
+        chunks.push(text.slice(start, i + 1));
+        start = i + 1;
+        count = 0;
+      }
+    }
+  }
+  if (start < text.length) {
+    chunks.push(text.slice(start));
+  }
+  return chunks;
+}
 
 function appendOne(transcript, type, rawText, cap) {
   const text = rawText ?? "";
   const stripped = text.replace(/^\r+/, "");
-  const entry = { id: nextId++, type, text: stripped };
 
-  let next;
   if (text.startsWith("\r") && stripped.trim() !== "" && transcript.length > 0) {
     const last = transcript[transcript.length - 1];
     if (!last.text.endsWith("\n") && last.type === type) {
-      next = [...transcript.slice(0, -1), { ...last, text: stripped }];
-    } else {
-      next = [...transcript, entry];
+      const next = [...transcript.slice(0, -1), { ...last, text: stripped }];
+      return next.length > cap ? next.slice(-cap) : next;
     }
-  } else {
-    next = [...transcript, entry];
   }
 
+  const pieces = type === "output" ? splitLargeOutput(stripped) : [stripped];
+  const entries = pieces.map((piece) => ({ id: nextId++, type, text: piece }));
+  const next = [...transcript, ...entries];
   return next.length > cap ? next.slice(-cap) : next;
 }
 
@@ -65,10 +88,7 @@ function formatPromptEcho(line, isContinuation) {
     .join("\n");
 }
 
-// status: 'complete' | 'incomplete' | 'syntax' from worker shellStatus().
-// Returns { state, submit: string | null, answer?: string }.
-// Blank line terminates a buffered compound block (unless still inside an
-// unclosed string/bracket where status remains 'incomplete').
+// Blank line submits a buffered compound block unless still inside an open string/bracket
 export function submitLine(state, line, status) {
   if (state.waitingForInput) {
     return { state, submit: null, answer: line };
@@ -95,7 +115,7 @@ export function submitLine(state, line, status) {
       submit: null,
     };
   }
-  // complete or syntax (syntax still executes so worker emits the traceback)
+  // Syntax errors still run so the worker emits the traceback
   const withEcho = appendTranscript(
     state,
     "shell_input",
@@ -147,7 +167,6 @@ export function historyNext(state) {
   return { state: { ...state, historyIndex: idx }, line: state.history[idx] };
 }
 
-// Ctrl+C while buffering cancels the incomplete block (IDLE behaviour).
 export function cancelBuffer(state) {
   return appendTranscript(
     { ...state, buffer: "", historyIndex: null, draft: "" },
@@ -156,9 +175,6 @@ export function cancelBuffer(state) {
   );
 }
 
-// Pure Tab / Shift+Tab indentation helper for the shell textarea.
-// Indents at cursor (or all lines in a multi-line selection) by `indentSize`
-// spaces, and outdents current/selected lines on Shift+Tab.
 export function applyTabIndent(
   value,
   selectionStart,

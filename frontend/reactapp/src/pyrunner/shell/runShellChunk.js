@@ -1,8 +1,3 @@
-// Shared worker execution pipeline extracted from Worker.js runCode.
-// Both runCode (check_entry) and runShellChunk (check_shell_chunk) run through
-// this factory so callback wiring, GUI bridge, auto-import, interrupt watchdog,
-// and result conversion stay in one place.
-
 export function makeExecuteInWorker({ reloader, makeRunnerCallback, createBridgeForRun }) {
   return async function executeInWorker(
     pythonEntryName,

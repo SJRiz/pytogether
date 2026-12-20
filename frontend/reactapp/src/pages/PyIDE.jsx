@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { jwtDecode } from "jwt-decode";
 import { saveAs } from 'file-saver';
@@ -64,6 +64,20 @@ const AWARENESS_THROTTLE_MS = 50;
 const MAX_DOC_BYTES = 70 * 1024;
 const WARN_DOC_BYTES = 60 * 1024;
 
+// Keep basicSetup stable so PyIDE re-renders don't reconfigure CodeMirror
+const EDITOR_BASIC_SETUP = {
+  lineNumbers: true,
+  foldGutter: true,
+  dropCursor: false,
+  allowMultipleSelections: false,
+  indentOnInput: true,
+  bracketMatching: true,
+  closeBrackets: true,
+  autocompletion: true,
+  highlightSelectionMatches: true,
+  searchKeymap: true,
+};
+
 // ERROR LINE DECORATION SETUP
 const errorLineDeco = Decoration.line({ class: "cm-error-line" });
 const addErrorEffect = StateEffect.define();
@@ -99,7 +113,6 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
   const [chatInput, setChatInput] = useState("");
   const [isEditingName, setIsEditingName] = useState(false);
   const [tempName, setTempName] = useState(projectName);
-  const [latency, setLatency] = useState(null);
   const [showShareModal, setShowShareModal] = useState(false);
   const [editorCrashed, setEditorCrashed] = useState(false);
   const [showSizeWarning, setShowSizeWarning] = useState(false);
@@ -160,7 +173,9 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
   const wsRef = useRef(null);
 
   const editorViewRef = useRef(null);
+  const isConnectedRef = useRef(false);
   const lastPingRef = useRef(null);
+  const latencyRef = useRef(null);
   const unansweredPingSinceRef = useRef(null);
   const reconnectTimerRef = useRef(null);
   const reconnectAttemptRef = useRef(0);
@@ -337,6 +352,16 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
 
   runnerRef.current = runner;
   voiceRef.current = voice;
+  isConnectedRef.current = isConnected;
+
+  const syncEditorIndentOnCreate = pyEditor.syncEditorIndentOnCreate;
+  const handleEditorChange = useCallback((value) => {
+    if (!ytextRef.current && !isConnectedRef.current) setCode(value);
+  }, []);
+  const handleCreateEditor = useCallback((view) => {
+    editorViewRef.current = view;
+    syncEditorIndentOnCreate(view);
+  }, [syncEditorIndentOnCreate]);
 
   useEffect(() => {
     if (isSynced && ytextRef.current) {
@@ -1156,8 +1181,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
 
             case 'pong':
               if (lastPingRef.current && data.timestamp === lastPingRef.current) {
-                const newLatency = Date.now() - lastPingRef.current;
-                setLatency(newLatency);
+                latencyRef.current = Date.now() - lastPingRef.current;
               }
               break;
           }
@@ -1472,7 +1496,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
   const editorSlot = (
     <div className="h-full flex flex-col relative">
       {connectionBanner}
-      <div ref={canvas.containerRef} className="flex-1 min-h-0 relative">
+      <div ref={canvas.containerRef} className="flex-1 min-h-0 relative overflow-hidden">
         {editorCrashed ? (
           <div className="flex-1 flex items-center justify-center bg-gray-900 h-full">
             <div className="flex flex-col items-center space-y-4 p-8 bg-gray-800 rounded-lg max-w-md">
@@ -1501,25 +1525,9 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
               value={ytextRef.current.toString()}
               theme={pyTogetherEditorTheme}
               extensions={editorExtensions}
-              onChange={(value) => {
-                if (!ytextRef.current && !isConnected) setCode(value);
-              }}
-              onCreateEditor={(view) => {
-                editorViewRef.current = view;
-                pyEditor.syncEditorIndentOnCreate(view);
-              }}
-              basicSetup={{
-                lineNumbers: true,
-                foldGutter: true,
-                dropCursor: false,
-                allowMultipleSelections: false,
-                indentOnInput: true,
-                bracketMatching: true,
-                closeBrackets: true,
-                autocompletion: true,
-                highlightSelectionMatches: true,
-                searchKeymap: true,
-              }}
+              onChange={handleEditorChange}
+              onCreateEditor={handleCreateEditor}
+              basicSetup={EDITOR_BASIC_SETUP}
             />
             <canvas
               ref={canvas.canvasRef}
@@ -1554,7 +1562,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
 
   const consoleHeaderSlot = (
     <div
-      className="flex items-center bg-gray-900/70 p-0.5 rounded-md border border-gray-700/80"
+      className="flex items-center bg-gray-900/70 p-0.5 rounded-md border border-gray-700/80 min-w-0"
       role="tablist"
       aria-label="Console and Shell tabs"
     >
@@ -1563,7 +1571,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         role="tab"
         aria-selected={activeConsoleTab === "console"}
         onClick={() => handleSelectConsoleTab("console")}
-        className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors cursor-pointer ${
+        className={`flex items-center gap-1 @[280px]:gap-1.5 px-1 @[250px]:px-1.5 @[280px]:px-2.5 py-1 rounded text-[11px] @[280px]:text-xs font-medium transition-colors cursor-pointer ${
           activeConsoleTab === "console"
             ? "bg-gray-700 text-white shadow-sm"
             : "text-gray-400 hover:text-gray-200"
@@ -1579,7 +1587,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         role="tab"
         aria-selected={activeConsoleTab === "shell"}
         onClick={() => handleSelectConsoleTab("shell")}
-        className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors cursor-pointer ${
+        className={`flex items-center gap-1 @[280px]:gap-1.5 px-1 @[250px]:px-1.5 @[280px]:px-2.5 py-1 rounded text-[11px] @[280px]:text-xs font-medium transition-colors cursor-pointer ${
           activeConsoleTab === "shell"
             ? "bg-gray-700 text-white shadow-sm"
             : "text-gray-400 hover:text-gray-200"
@@ -1607,8 +1615,8 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       shell={shell}
       isLoading={runner.isLoading}
       isRunActive={executionOwner === "run" || runner.isRunning}
+      isActive={activeConsoleTab === "shell"}
       indentSize={pyEditor.indentSize}
-      onOpenSyncTeaser={isGroupOwner ? () => handleOpenProTeaser('shell_sync') : null}
     />
   );
 
@@ -1734,12 +1742,12 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
     <button
       type="button"
       onClick={() => handleOpenProTeaser(activeConsoleTab === "shell" ? "shell_sync" : "sync")}
-      className="mr-1.5 px-2 py-0.5 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-200 rounded transition-colors flex items-center gap-1.5 cursor-pointer"
+      className="mr-0.5 @[280px]:mr-1.5 p-0.5 @[260px]:p-1 @[280px]:px-2 @[280px]:py-0.5 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-200 rounded transition-colors flex items-center gap-1 @[330px]:gap-1.5 cursor-pointer"
       title={activeConsoleTab === "shell" ? "Sync Shell (Pro)" : "Sync Console (Pro)"}
     >
-      <RefreshCw className="h-3 w-3 text-indigo-300" />
-      <span className="text-xs font-medium">Sync</span>
-      <span className="px-1 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide bg-indigo-500/30 text-indigo-200 leading-none">
+      <RefreshCw className="h-3 w-3 text-indigo-300 flex-shrink-0" />
+      <span className="hidden @[330px]:inline text-xs font-medium">Sync</span>
+      <span className="hidden @[280px]:inline px-1 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide bg-indigo-500/30 text-indigo-200 leading-none">
         Pro
       </span>
     </button>
@@ -1753,7 +1761,8 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
         editorContent={editorSlot}
         consoleHeaderContent={consoleHeaderSlot}
         consoleContent={consoleSlot}
-        consoleBodyOverride={activeConsoleTab === "shell" ? shellSlot : null}
+        shellContent={shellSlot}
+        isShellActive={activeConsoleTab === "shell"}
         consoleProControl={consoleProSlot}
         onClearConsole={activeConsoleTab === "shell" ? shell.clear : runner.clearConsole}
         clearButtonTitle={activeConsoleTab === "shell" ? "Clear Shell" : "Clear Console"}

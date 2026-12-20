@@ -1,7 +1,3 @@
-// Shared part classification and entry append helpers for Console and Shell.
-// Console keeps consoleOutput, errorLine, and DisplayPane state; Shell keeps
-// transcript, buffer, and history in shellState.js.
-
 export function classifyPart(
   part,
   { showSystemExit = false, dropInputEcho = false, preserveInputType = false } = {}

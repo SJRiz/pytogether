@@ -26,19 +26,34 @@ const ConsoleEntry = memo(function ConsoleEntry({
 }) {
   const rawText = entry.content ?? entry.text ?? "";
 
-  const html = useMemo(() => {
+  const { html, estimatedHeight } = useMemo(() => {
     const escaped = rawText
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;");
-    return Anser.ansiToHtml(escaped);
+    let lines = 1;
+    for (let i = 0; i < rawText.length; i++) {
+      if (rawText.charCodeAt(i) === 10) lines++;
+    }
+    return {
+      html: Anser.ansiToHtml(escaped),
+      estimatedHeight: Math.max(20, lines * 20),
+    };
   }, [rawText]);
 
   const colorClass = getTextColorClass(entry.type);
+  const containmentStyle = useMemo(
+    () => ({
+      contentVisibility: "auto",
+      containIntrinsicSize: `auto ${estimatedHeight}px`,
+      contain: "layout style",
+    }),
+    [estimatedHeight]
+  );
 
   if (compact) {
     return (
-      <div className="py-0.5">
+      <div className="py-0.5" style={containmentStyle}>
         <div
           className={`whitespace-pre-wrap break-words font-mono text-xs md:text-sm ${colorClass}`}
           dangerouslySetInnerHTML={{ __html: html }}
@@ -48,7 +63,7 @@ const ConsoleEntry = memo(function ConsoleEntry({
   }
 
   return (
-    <div className="flex items-start space-x-2 py-1">
+    <div className="flex items-start space-x-2 py-1" style={containmentStyle}>
       {showTimestamp && entry.timestamp && (
         <span className="text-gray-500 text-xs mt-0.5 min-w-[60px]">
           {entry.timestamp.toLocaleTimeString([], {

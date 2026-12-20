@@ -1,5 +1,5 @@
-import { useState, useEffect, useLayoutEffect, useRef } from "react";
-import { ArrowDown, RefreshCw, Send, Square } from "lucide-react";
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
+import { ArrowDown, Send, Square } from "lucide-react";
 import ConsoleEntry from "./ConsoleEntry";
 import { applyTabIndent } from "../pyrunner/shell/shellState";
 
@@ -7,13 +7,17 @@ export default function ShellPane({
   shell,
   isLoading = false,
   isRunActive = false,
+  isActive = true,
   indentSize = 4,
-  onOpenSyncTeaser = null,
 }) {
   const [line, setLine] = useState("");
   const containerRef = useRef(null);
   const scrollRef = useRef(null);
   const atBottomRef = useRef(true);
+  const autoScrollingRef = useRef(false);
+  const lastScrollTopRef = useRef(0);
+  const scrollRafRef = useRef(null);
+  const settleRafRef = useRef(null);
   const pendingSelectionRef = useRef(null);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const { state } = shell;
@@ -21,7 +25,6 @@ export default function ShellPane({
   const isInputDisabled =
     isLoading || isRunActive || (state.busy && !state.waitingForInput);
 
-  // Restore caret/selection after programmatic edits (e.g., Tab / Shift+Tab)
   useLayoutEffect(() => {
     const pending = pendingSelectionRef.current;
     const el = shell.inputRef.current;
@@ -31,36 +34,108 @@ export default function ShellPane({
     }
   }, [line, shell.inputRef]);
 
-  // Auto-resize textarea to match single or multi-line content
+  // Reset height without reading scrollHeight when empty to avoid forced layout
   useEffect(() => {
     const el = shell.inputRef.current;
     if (!el) return;
+    if (!line) {
+      if (el.style.height) el.style.height = "";
+      return;
+    }
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
   }, [line, shell.inputRef]);
 
-  // Keep transcript scrolled to bottom when user hasn't scrolled up
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el && atBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [state.transcript]);
-
-  const handleScroll = () => {
+  const snapToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
-    atBottomRef.current = atBottom;
-    setShowScrollToBottom(!atBottom);
+    if (scrollRafRef.current !== null) {
+      cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+    }
+    if (settleRafRef.current !== null) {
+      cancelAnimationFrame(settleRafRef.current);
+      settleRafRef.current = null;
+    }
+    autoScrollingRef.current = true;
+    atBottomRef.current = true;
+    setShowScrollToBottom((prev) => (prev ? false : prev));
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+
+    // Re-snap if content-visibility expands newly revealed wrapped entries
+    let remaining = 4;
+    const settle = () => {
+      settleRafRef.current = null;
+      const node = scrollRef.current;
+      if (!node || !autoScrollingRef.current) return;
+      const gap = node.scrollHeight - node.scrollTop - node.clientHeight;
+      if (gap > 2 && remaining-- > 0) {
+        node.scrollTop = node.scrollHeight;
+        lastScrollTopRef.current = node.scrollTop;
+        settleRafRef.current = requestAnimationFrame(settle);
+      } else {
+        lastScrollTopRef.current = node.scrollTop;
+        autoScrollingRef.current = false;
+      }
+    };
+    settleRafRef.current = requestAnimationFrame(settle);
+  }, []);
+
+  useEffect(() => {
+    if (!isActive || state.transcript.length === 0) return;
+    if (atBottomRef.current) {
+      snapToBottom();
+    }
+  }, [state.transcript, isActive, snapToBottom]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+      if (settleRafRef.current !== null) {
+        cancelAnimationFrame(settleRafRef.current);
+      }
+    };
+  }, []);
+
+  const cancelAutoScroll = () => {
+    autoScrollingRef.current = false;
+    if (settleRafRef.current !== null) {
+      cancelAnimationFrame(settleRafRef.current);
+      settleRafRef.current = null;
+    }
+  };
+
+  const handleScroll = () => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = scrollRef.current;
+      if (!el) return;
+      const prevTop = lastScrollTopRef.current;
+      const currTop = el.scrollTop;
+      lastScrollTopRef.current = currTop;
+      const atBottom = el.scrollHeight - currTop - el.clientHeight <= 24;
+      if (autoScrollingRef.current) {
+        if (!atBottom) {
+          el.scrollTop = el.scrollHeight;
+          lastScrollTopRef.current = el.scrollTop;
+        }
+        return;
+      }
+      // Only unpin when the user actually scrolled upward, not when streaming grows scrollHeight
+      if (atBottomRef.current && !atBottom && currTop >= prevTop) {
+        return;
+      }
+      atBottomRef.current = atBottom;
+      setShowScrollToBottom((prev) => (prev === !atBottom ? prev : !atBottom));
+    });
   };
 
   const scrollToBottom = () => {
-    const el = scrollRef.current;
-    if (!el) return;
-    atBottomRef.current = true;
-    setShowScrollToBottom(false);
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    snapToBottom();
   };
 
   const submitCurrentLine = () => {
@@ -71,15 +146,22 @@ export default function ShellPane({
     shell.submit(value);
   };
 
-  // Keep focus inside ShellPane while a chunk runs so Ctrl+C immediately interrupts
+  // Keep focus in ShellPane while running so Ctrl+C can interrupt, and refocus input once enabled
   useEffect(() => {
+    if (!isActive) return;
     if (state.busy && !state.waitingForInput) {
       containerRef.current?.focus();
+    } else if (state.waitingForInput) {
+      shell.inputRef.current?.focus();
     }
-  }, [state.busy, state.waitingForInput]);
+  }, [isActive, state.busy, state.waitingForInput, shell.inputRef]);
 
   const onContainerKeyDown = (e) => {
-    if (e.key === "c" && e.ctrlKey && !e.metaKey && state.busy) {
+    if (e.key.toLowerCase() === "d" && e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      return;
+    }
+    if (e.key.toLowerCase() === "c" && e.ctrlKey && !e.metaKey && state.busy) {
       const selection = window.getSelection();
       if (!selection || selection.toString().length === 0) {
         e.preventDefault();
@@ -124,9 +206,11 @@ export default function ShellPane({
       return;
     }
 
-    if (e.key === "d" && e.ctrlKey && !e.metaKey && state.waitingForInput && line === "") {
+    if (e.key.toLowerCase() === "d" && e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
-      shell.sendEof();
+      if (state.waitingForInput && line === "") {
+        shell.sendEof();
+      }
       return;
     }
 
@@ -195,31 +279,14 @@ export default function ShellPane({
       className="flex flex-col flex-1 min-h-0 bg-gray-900 outline-none"
       onClick={handleContainerClick}
     >
-      {/* Subtle info bar */}
-      <div className="px-3 py-1.5 bg-gray-800/70 border-b border-gray-700/70 flex items-center justify-between gap-2 text-[11px] text-gray-400 flex-shrink-0">
-        <span className="truncate">
-          Local to you (not shared) · Run resets namespace
-        </span>
-        {isLoading ? (
-          <span className="text-yellow-400 flex-shrink-0">Loading...</span>
-        ) : isRunActive ? (
-          <span className="text-amber-400 flex-shrink-0">Console running</span>
-        ) : state.waitingForInput ? (
-          <span className="text-blue-400 animate-pulse flex-shrink-0">
-            Waiting for input...
-          </span>
-        ) : state.busy ? (
-          <span className="text-green-400 animate-pulse flex-shrink-0">
-            Running...
-          </span>
-        ) : null}
-      </div>
 
-      {/* Scrollable transcript */}
       <div className="relative flex-1 min-h-0 flex flex-col">
         <div
           ref={scrollRef}
           onScroll={handleScroll}
+          onWheel={cancelAutoScroll}
+          onTouchStart={cancelAutoScroll}
+          onMouseDown={cancelAutoScroll}
           className="flex-1 p-3 md:p-4 overflow-y-auto font-mono text-xs md:text-sm space-y-0.5 scrollbar-hide min-h-0"
           style={{ scrollbarWidth: "none" }}
         >
@@ -242,31 +309,8 @@ export default function ShellPane({
                 Continues in the namespace left behind by{" "}
                 <span className="text-gray-300">Run</span>; clicking{" "}
                 <span className="text-gray-300">Run</span> restarts the shell
-                namespace. Libraries like numpy, pandas, matplotlib, turtle, and
-                pygame auto-install on import.
+                namespace.
               </p>
-              <p className="text-gray-500">
-                This shell is local to your browser (other room members cannot
-                see it). Leftover{" "}
-                <span className="font-mono">asyncio.create_task()</span>{" "}
-                background tasks are cancelled when a prompt finishes.
-              </p>
-              {onOpenSyncTeaser && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenSyncTeaser();
-                  }}
-                  className="mt-1 inline-flex items-center gap-1.5 px-2.5 py-1 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-200 rounded-md transition-colors text-xs font-medium cursor-pointer"
-                >
-                  <RefreshCw className="h-3 w-3 text-indigo-300" />
-                  <span>Share shell with room</span>
-                  <span className="px-1 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide bg-indigo-500/30 text-indigo-200 leading-none">
-                    Pro
-                  </span>
-                </button>
-              )}
             </div>
           ) : (
             state.transcript.map((entry) => (
@@ -291,7 +335,6 @@ export default function ShellPane({
         )}
       </div>
 
-      {/* Sticky shell input bar */}
       <div
         className="border-t border-gray-700 bg-gray-800 p-2.5 flex items-start gap-2 flex-shrink-0"
         onClick={(e) => e.stopPropagation()}
@@ -310,7 +353,7 @@ export default function ShellPane({
           onKeyDown={onKeyDown}
           onPaste={onPaste}
           disabled={isInputDisabled}
-          className="flex-1 bg-gray-700 text-white px-2.5 py-1.5 rounded text-xs md:text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50 disabled:cursor-not-allowed resize-none leading-5 max-h-40 overflow-y-auto"
+          className="flex-1 min-w-0 bg-gray-700 text-white px-2.5 py-1.5 rounded text-xs md:text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50 disabled:cursor-not-allowed resize-none leading-5 max-h-40 overflow-y-auto"
           placeholder={placeholder}
           autoComplete="off"
           autoCorrect="off"
@@ -331,11 +374,11 @@ export default function ShellPane({
           <button
             type="button"
             onClick={shell.stop}
-            className="flex items-center gap-1 px-2.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded text-xs font-medium flex-shrink-0"
+            className="flex items-center gap-1 px-2 @[260px]:px-2.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded text-xs font-medium flex-shrink-0"
             title="Stop Shell Execution (Ctrl+C)"
           >
             <Square className="h-3.5 w-3.5" />
-            <span>Stop</span>
+            <span className="hidden @[260px]:inline">Stop</span>
           </button>
         )}
       </div>

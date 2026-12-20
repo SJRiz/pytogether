@@ -1,6 +1,3 @@
-// Decoupled React hook for the interactive Python REPL shell.
-// Shares only taskClient, classifyPart, DisplayPane handlers, and the
-// parent-owned executionLock with the Console/Run pipeline.
 import { useState, useRef, useCallback } from "react";
 import {
   taskClient,
@@ -129,9 +126,7 @@ export function useShell({ executionLock, isLoading = false, onImage, onUiMessag
       checkingStatusRef.current = true;
       try {
         status = await getShellStatus(candidate);
-        // When submitting a multi-line paste or recalled multi-line compound block
-        // directly (without an explicit blank line), append a compound terminator
-        // if that makes it complete.
+        // Append a compound terminator if a pasted or recalled multi-line block only lacks one
         if (status === "incomplete" && !s.buffer && line.includes("\n")) {
           const withTerminator = candidate.endsWith("\n")
             ? candidate + "\n"
@@ -143,7 +138,6 @@ export function useShell({ executionLock, isLoading = false, onImage, onUiMessag
           }
         }
       } catch {
-        // Fall through as complete so worker surfaces syntax/runtime errors
         status = "complete";
       } finally {
         checkingStatusRef.current = false;

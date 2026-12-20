@@ -17,7 +17,6 @@ import { classifyPart, appendEntry, extractErrorLine } from "../consoleParts.js"
 test("shellState handles complete, incomplete, compound termination, syntax, and blank lines", () => {
   let s = createShellState();
 
-  // Simple complete expression
   let r = submitLine(s, "x = 5", "complete");
   s = r.state;
   assert.equal(r.submit, "x = 5");
@@ -25,7 +24,6 @@ test("shellState handles complete, incomplete, compound termination, syntax, and
   assert.equal(s.transcript.at(-1).text, ">>> x = 5");
   s = { ...s, busy: false };
 
-  // Incomplete def -> ... -> body -> blank line submits with terminator
   r = submitLine(s, "def f():", "incomplete");
   s = r.state;
   assert.equal(r.submit, null);
@@ -44,21 +42,17 @@ test("shellState handles complete, incomplete, compound termination, syntax, and
   assert.equal(s.buffer, "");
   s = { ...s, busy: false };
 
-  // Syntax error submits so worker emits traceback
   r = submitLine(s, "x = = 1", "syntax");
   assert.equal(r.submit, "x = = 1");
   s = { ...r.state, busy: false };
 
-  // Blank line with no buffer is a prompt echo no-op
   r = submitLine(s, "", "complete");
   assert.equal(r.submit, null);
   s = r.state;
 
-  // History prev/next with draft preservation
   let h = historyPrev(s, "draft");
   assert.equal(h.line, "x = = 1");
   h = historyPrev(h.state, h.line);
-  assert.ok(h.line.startsWith("def f():"));
   assert.equal(h.line, "def f():\n    return 1");
   h = historyNext(h.state);
   assert.equal(h.line, "x = = 1");
@@ -89,7 +83,6 @@ test("shellState formats multi-line paste echo and handles transcript cap, waiti
   assert.equal(t.transcript.length, TRANSCRIPT_CAP);
   assert.equal(t.transcript[0].text, "50");
 
-  // Batch append with cap
   const b = appendTranscriptBatch(
     createShellState(),
     [
@@ -101,17 +94,14 @@ test("shellState formats multi-line paste echo and handles transcript cap, waiti
   assert.equal(b.transcript.length, 1);
   assert.equal(b.transcript[0].text, "100%");
 
-  // Multi-line paste formatting
   const pasted = submitLine(createShellState(), "def f():\n    return 1\n", "complete");
   assert.equal(pasted.state.transcript[0].text, ">>> def f():\n...     return 1");
 
-  // waitingForInput routes line as answer, not chunk
   const w = { ...createShellState(), waitingForInput: true, busy: true };
   const wr = submitLine(w, "jawad", "complete");
   assert.equal(wr.answer, "jawad");
   assert.equal(wr.submit, null);
 
-  // cancelBuffer clears incomplete block and appends KeyboardInterrupt
   let c = submitLine(createShellState(), "def f():", "incomplete").state;
   c = cancelBuffer(c);
   assert.equal(c.buffer, "");
@@ -169,21 +159,18 @@ test("consoleParts classifyPart parameterizes SystemExit and input echo, and app
 });
 
 test("applyTabIndent indents and outdents single-line and multi-line selections cleanly", () => {
-  // Single cursor insert at start of line
   assert.deepEqual(applyTabIndent("return 1", 0, 0, { indentSize: 4 }), {
     value: "    return 1",
     selectionStart: 4,
     selectionEnd: 4,
   });
 
-  // Respects 2-space indentSize
   assert.deepEqual(applyTabIndent("pass", 0, 0, { indentSize: 2 }), {
     value: "  pass",
     selectionStart: 2,
     selectionEnd: 2,
   });
 
-  // Shift+Tab outdent single line (exact & partial spaces & end-of-line caret)
   assert.deepEqual(
     applyTabIndent("    return 1", 12, 12, { shiftKey: true, indentSize: 4 }),
     { value: "return 1", selectionStart: 8, selectionEnd: 8 }
@@ -193,7 +180,6 @@ test("applyTabIndent indents and outdents single-line and multi-line selections 
     { value: "return 1", selectionStart: 0, selectionEnd: 0 }
   );
 
-  // Multi-line selection Tab indent and Shift+Tab outdent
   const multi = "def f():\nx = 1\nreturn x";
   const indented = applyTabIndent(multi, 9, multi.length, { indentSize: 4 });
   assert.equal(indented.value, "def f():\n    x = 1\n    return x");
@@ -211,4 +197,11 @@ test("applyTabIndent indents and outdents single-line and multi-line selections 
     selectionStart: 9,
     selectionEnd: multi.length,
   });
+});
+
+test("appendTranscript splits oversized multi-line output blocks so content-visibility can cull off-screen lines", () => {
+  const bigOutput = Array.from({ length: 100 }, (_, i) => `line ${i}`).join("\n") + "\n";
+  const s = appendTranscript(createShellState(), "output", bigOutput);
+  assert.equal(s.transcript.length, 3);
+  assert.equal(s.transcript.map((e) => e.text).join(""), bigOutput);
 });

@@ -1,7 +1,4 @@
-// Synchronous mutual-exclusion lock shared between Run and Shell.
-// Only one worker task may run at a time (single worker, single namespace,
-// single sync-message input channel, single TaskClient runId).
-
+// Mutual-exclusion lock so Run and Shell never share the worker simultaneously
 export function createExecutionLock(onChange) {
   let owner = null;
   return {

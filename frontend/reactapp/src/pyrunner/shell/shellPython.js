@@ -1,12 +1,7 @@
-// Python additions appended to PYTHON_RUNNER_WRAPPER in Worker.js.
-// Relies on wrapper globals: default_runner, _ensure_gui_bridges, _flush_shims,
-// _install_asyncio_hooks, _is_stop_requested, _cancel_active_task,
-// _maybe_rewrite_asyncio_run (patched for mode="single"), _ACTIVE_ASYNC_TASK,
-// _USER_CANCELLED, _RUN_ACTIVE, _PENDING_ASYNCIO_RUNS, _ORIG_ASYNCIO_RUN,
-// _patched_asyncio_run.
 export const SHELL_PYTHON = `
 import codeop as _codeop
 import linecache as _linecache
+import re as _re
 
 _SHELL_COMPOUND = tuple(
     cls for cls in (
@@ -21,16 +16,33 @@ _SHELL_COMPOUND = tuple(
 _SHELL_COMPILER = _codeop.CommandCompiler()
 _SHELL_COMPILER.compiler.flags |= ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
 
+_PIP_INSTALL_RE = _re.compile(
+    r"^[ \\t]*(?:[!%]?[ \\t]*pip3?|python3?[ \\t]+-m[ \\t]+pip)[ \\t]+install\\b(.*)$",
+    _re.IGNORECASE | _re.MULTILINE,
+)
+
+
+def _pip_install_note(source):
+    match = _PIP_INSTALL_RE.search(source)
+    if not match:
+        return None
+    pkg_hint = None
+    for tok in match.group(1).split():
+        if tok.startswith("-"):
+            continue
+        cleaned = _re.split(r"[=<>!~\\[]", tok, maxsplit=1)[0].strip("\\"'")
+        if cleaned and cleaned.replace("-", "_").isidentifier():
+            pkg_hint = cleaned.replace("-", "_")
+            break
+    example = f"import {pkg_hint}" if pkg_hint else "import numpy"
+    return (
+        f"Note: You don't need pip install here — PyTogether automatically "
+        f"installs supported packages when you import them (e.g. {example}).\\n"
+    )
+
 
 def shell_status(source):
-    """Return 'complete' | 'incomplete' | 'syntax'.
-    codeop alone is not enough:
-    - append newline so one-line compound statements complete
-    - enable PyCF_ALLOW_TOP_LEVEL_AWAIT so top-level await / async with buffer properly
-    - compound block without blank-line terminator stays incomplete
-    - trailing backslash is incomplete, not syntax
-    - multi-statement paste: single-mode rejects, ast.parse accepts
-    """
+    """Return 'complete', 'incomplete', or 'syntax' for shell input buffering."""
     try:
         code = _SHELL_COMPILER(source + "\\n", "<shell>", "single")
     except (SyntaxError, OverflowError, ValueError):
@@ -47,6 +59,7 @@ def shell_status(source):
             return "incomplete" if source.rstrip().endswith("\\\\") else "syntax"
     if code is None:
         return "incomplete"
+    # Keep multi-line compound blocks open until terminated by a blank line
     lines = source.split("\\n")
     if len(lines) > 1 and lines[-1].strip() != "":
         try:
@@ -81,13 +94,7 @@ def _is_shell_interrupt(exc):
 
 
 async def check_shell_chunk(source, callback):
-    """Execute a REPL shell chunk in default_runner.console.locals.
-    Differences from check_entry:
-    - filename '<shell>' (no /main.py linecache clobber, no '<shell>' disk file)
-    - no _reset_shims (turtle/pygame/tk state persists across chunks)
-    - AST statement splitting (single mode compiles only one statement)
-    - own try/except so errors stop remaining pasted statements and cancels re-raise
-    """
+    """Execute a REPL shell chunk in default_runner.console.locals without resetting shims."""
     global _ACTIVE_ASYNC_TASK, _USER_CANCELLED, _RUN_ACTIVE, _PENDING_ASYNCIO_RUNS
     default_runner.filename = "<shell>"
     default_runner.set_callback(callback)
@@ -119,6 +126,9 @@ async def check_shell_chunk(source, callback):
                 "syntax_error",
                 text="".join(traceback.format_exception_only(type(e), e)),
             )
+            pip_note = _pip_install_note(source)
+            if pip_note:
+                default_runner.output("system", text=pip_note)
             default_runner.output_buffer.flush()
             return None
 
