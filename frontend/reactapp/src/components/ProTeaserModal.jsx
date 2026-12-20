@@ -9,6 +9,13 @@ const TEASER_FEATURES = {
       'Members see the exact console output you see whenever you run code.  No screen-share lag or asking what their terminal printed.',
     source: 'pro_teaser_sync',
   },
+  shell_sync: {
+    icon: Terminal,
+    title: 'Shared interactive shell',
+    description:
+      'Run live Python shell commands together — room members follow your REPL session and output in real time, and you can hand off control whenever you want.',
+    source: 'pro_teaser_sync',
+  },
   permissions: {
     icon: Shield,
     title: 'Permissions & session control',

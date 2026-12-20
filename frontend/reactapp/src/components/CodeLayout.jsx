@@ -6,6 +6,8 @@ export default function CodeLayout({
   headerContent,
   editorContent,
   consoleContent,
+  consoleHeaderContent,
+  consoleBodyOverride,
   chatContent,
   chatInputContent,
   plotContent,
@@ -19,9 +21,12 @@ export default function CodeLayout({
   connectionText = "Connected",
   isLoading,
   isRunning,
+  isRunDisabled = false,
+  runDisabledTitle = "Wait for current execution to finish",
   onRun,
   onStop,
   onClearConsole,
+  clearButtonTitle = "Clear Console",
   showTimestamps,
   onToggleTimestamps,
   connectedUsers = [],
@@ -116,12 +121,13 @@ export default function CodeLayout({
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   };
 
+  const hasConsoleOverride = Boolean(consoleBodyOverride);
   useEffect(() => {
     const el = consoleScrollRef.current;
-    if (el && consoleAtBottomRef.current) {
+    if (!hasConsoleOverride && el && consoleAtBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [consoleContent]);
+  }, [consoleContent, hasConsoleOverride]);
 
   useEffect(() => {
     if (showChat) {
@@ -337,9 +343,10 @@ export default function CodeLayout({
               <button onClick={onStop} className="flex items-center space-x-1 md:space-x-2 px-2 md:px-4 py-1.5 md:py-2 bg-red-600 rounded-lg hover:bg-red-700 transition-colors text-sm md:text-base" title="Stop Execution"><X className="h-4 w-4" /><span className="hidden sm:inline">Stop</span></button>
             ) : (
               <button
-                onClick={() => { setShowConsole(true); onRun(); }}
-                className="flex items-center space-x-1 md:space-x-2 px-2 md:px-4 py-1.5 md:py-2 bg-green-600 rounded-lg hover:bg-green-700 transition-colors text-sm md:text-base"
-                title="Run Code"
+                onClick={() => { if (isRunDisabled) return; setShowConsole(true); onRun(); }}
+                disabled={isRunDisabled}
+                className="flex items-center space-x-1 md:space-x-2 px-2 md:px-4 py-1.5 md:py-2 bg-green-600 rounded-lg hover:bg-green-700 disabled:bg-gray-600 disabled:opacity-60 disabled:cursor-not-allowed transition-colors text-sm md:text-base"
+                title={isRunDisabled ? runDisabledTitle : "Run Code"}
               >
                 <Play className="h-4 w-4" />
                 <span className="hidden sm:inline">Run</span>
@@ -425,12 +432,18 @@ export default function CodeLayout({
 
           <div className="flex flex-col bg-gray-850 h-full min-w-0 min-h-0" style={{ width: isMobile ? '100%' : `${consoleWidth}px` }}>
             <div className="bg-gray-800 px-3 md:px-4 py-2 border-b border-gray-700 flex items-center justify-between flex-shrink-0">
-              <div className="flex items-center space-x-2">
-                <Terminal className="h-4 w-4 text-gray-400" />
-                <h2 className="text-xs md:text-sm font-medium text-gray-300">Console</h2>
-                {inputContent && <span className="text-xs text-blue-400 animate-pulse">Waiting...</span>}
+              <div className="flex items-center space-x-2 min-w-0">
+                {consoleHeaderContent || (
+                  <>
+                    <Terminal className="h-4 w-4 text-gray-400" />
+                    <h2 className="text-xs md:text-sm font-medium text-gray-300">Console</h2>
+                  </>
+                )}
+                {!hasConsoleOverride && inputContent && (
+                  <span className="text-xs text-blue-400 animate-pulse">Waiting...</span>
+                )}
               </div>
-              <div className="flex items-center">
+              <div className="flex items-center flex-shrink-0">
                 {consoleProControl}
                 {onToggleTimestamps && (
                   <button
@@ -450,32 +463,40 @@ export default function CodeLayout({
                 <button onClick={() => { setShowPlot(!showPlot); if (!showPlot) setShowChat(false); }} className={`p-1 hover:bg-gray-700 rounded ${showPlot ? 'text-blue-400' : 'text-gray-400'}`} title={showPlot ? `Hide ${displayTitle}` : `Show ${displayTitle}`}>
                   <Eye className="h-4 w-4" />
                 </button>
-                <button onClick={onClearConsole} className="p-1 hover:bg-gray-700 rounded text-gray-400 hover:text-red-400" title="Clear Console">
+                <button onClick={onClearConsole} className="p-1 hover:bg-gray-700 rounded text-gray-400 hover:text-red-400" title={clearButtonTitle}>
                   <Trash2 className="h-4 w-4" />
                 </button>
               </div>
             </div>
 
-            <div className="relative flex-1 min-h-0 flex flex-col">
-              <div ref={consoleScrollRef} onScroll={handleConsoleScroll} onWheel={cancelConsoleAutoScroll} onTouchStart={cancelConsoleAutoScroll} onMouseDown={cancelConsoleAutoScroll} className="flex-1 p-3 md:p-4 overflow-y-auto bg-gray-900 font-mono text-xs md:text-sm space-y-1 scrollbar-hide min-h-0" style={{ scrollbarWidth: 'none' }}>
-                {consoleContent}
+            {hasConsoleOverride ? (
+              <div className="relative flex-1 min-h-0 flex flex-col">
+                {consoleBodyOverride}
               </div>
+            ) : (
+              <>
+                <div className="relative flex-1 min-h-0 flex flex-col">
+                  <div ref={consoleScrollRef} onScroll={handleConsoleScroll} onWheel={cancelConsoleAutoScroll} onTouchStart={cancelConsoleAutoScroll} onMouseDown={cancelConsoleAutoScroll} className="flex-1 p-3 md:p-4 overflow-y-auto bg-gray-900 font-mono text-xs md:text-sm space-y-1 scrollbar-hide min-h-0" style={{ scrollbarWidth: 'none' }}>
+                    {consoleContent}
+                  </div>
 
-              {showScrollToBottom && (
-                <button
-                  onClick={scrollConsoleToBottom}
-                  className="absolute bottom-3 right-3 z-10 flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-blue-600/90 hover:bg-blue-500 text-white text-xs shadow-lg backdrop-blur-sm transition-colors"
-                  title="Scroll to Bottom"
-                >
-                  <ArrowDown className="h-3.5 w-3.5" />
-                  <span>Latest</span>
-                </button>
-              )}
-            </div>
+                  {showScrollToBottom && (
+                    <button
+                      onClick={scrollConsoleToBottom}
+                      className="absolute bottom-3 right-3 z-10 flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-blue-600/90 hover:bg-blue-500 text-white text-xs shadow-lg backdrop-blur-sm transition-colors"
+                      title="Scroll to Bottom"
+                    >
+                      <ArrowDown className="h-3.5 w-3.5" />
+                      <span>Latest</span>
+                    </button>
+                  )}
+                </div>
 
-            <div className="flex-shrink-0" ref={inputContainerRef}>
-              {inputContent}
-            </div>
+                <div className="flex-shrink-0" ref={inputContainerRef}>
+                  {inputContent}
+                </div>
+              </>
+            )}
 
             {showPlot && (
               <div

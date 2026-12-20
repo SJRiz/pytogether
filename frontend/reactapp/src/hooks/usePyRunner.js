@@ -6,6 +6,11 @@ import {
   setUiMouseState,
   stopUiTask,
 } from "../pyrunner/TaskClient.js";
+import {
+  classifyPart,
+  appendEntry,
+  extractErrorLine,
+} from "../pyrunner/consoleParts.js";
 
 function playBase64Audio(base64Data, volume = 1.0, loops = 0) {
   try {
@@ -40,7 +45,7 @@ function playBase64Audio(base64Data, volume = 1.0, loops = 0) {
   }
 }
 
-export function usePyRunner() {
+export function usePyRunner({ executionLock = null } = {}) {
   const [isLoading, setIsLoading] = useState(true);
   const [isRunning, setIsRunning] = useState(false);
   const [waitingForInput, setWaitingForInput] = useState(false);
@@ -114,39 +119,76 @@ export function usePyRunner() {
   }, []);
 
   const addConsoleEntry = useCallback((content, type = "output", timestamp = new Date()) => {
-    setConsoleOutput((prev) => {
-      const strippedContent = content.replace(/^\r+/, "");
+    setConsoleOutput((prev) => appendEntry(prev, content, type, Infinity, timestamp));
+  }, []);
 
-      if (content.startsWith("\r") && strippedContent.trim() === "") {
-        return [
-          ...prev,
-          { id: Date.now() + Math.random(), content: strippedContent, type, timestamp },
-        ];
-      }
+  const handleImagePart = useCallback((part) => {
+    if (!part) return;
+    const src = `data:image/${part.format};base64,${part.data}`;
+    setPlotSrcState(src);
+    setDisplayMode("image");
+    setDisplayState({ src });
+  }, []);
 
-      if (content.startsWith("\r") && prev.length > 0) {
-        const lastEntry = prev[prev.length - 1];
+  const handleUiMessage = useCallback((msg) => {
+    if (!msg || !msg.kind) return;
 
-        if (lastEntry.content.endsWith("\n")) {
-          return [
-            ...prev,
-            { id: Date.now() + Math.random(), content: strippedContent, type, timestamp },
-          ];
+    if (msg.kind === "pygame_init") {
+      setDisplayMode("pygame");
+      setDisplayState({
+        width: msg.width || 640,
+        height: msg.height || 480,
+        caption: msg.caption || "Pygame Window",
+      });
+    } else if (msg.kind === "pygame_caption") {
+      setDisplayState((prev) => (prev ? { ...prev, caption: msg.caption } : prev));
+    } else if (msg.kind === "pygame_frame" || msg.kind === "pygame_frame_rgba") {
+      if (frameHandlerRef.current) {
+        frameHandlerRef.current(msg);
+      } else {
+        if (pendingFrameRef.current?.bitmap) {
+          pendingFrameRef.current.bitmap.close();
         }
-
-        if (lastEntry.type === type) {
-          return [
-            ...prev.slice(0, -1),
-            { ...lastEntry, content: strippedContent, timestamp },
-          ];
-        }
+        pendingFrameRef.current = msg;
       }
-
-      return [
-        ...prev,
-        { id: Date.now() + Math.random(), content: strippedContent, type, timestamp },
-      ];
-    });
+    } else if (msg.kind === "pygame_sound") {
+      playBase64Audio(msg.data, msg.volume, msg.loops);
+    } else if (msg.kind === "bt_init") {
+      pendingTurtleCmdsRef.current = msg.command ? [msg.command] : [];
+      setDisplayMode("turtle");
+      setDisplayState({
+        html: msg.html,
+        title: msg.title || "Basthon Turtle",
+        sessionId: Date.now() + Math.random(),
+      });
+    } else if (msg.kind === "bt_title") {
+      setDisplayState((prev) =>
+        prev ? { ...prev, title: msg.title || "Basthon Turtle" } : prev
+      );
+    } else if (msg.kind === "bt_command") {
+      if (turtleHandlerRef.current) {
+        turtleHandlerRef.current(msg.command);
+      } else {
+        pendingTurtleCmdsRef.current.push(msg.command);
+      }
+    } else if (msg.kind === "tkweb_open") {
+      pendingTkwebMsgsRef.current = [];
+      setDisplayMode("tkinter");
+      setDisplayState({
+        cid: msg.cid,
+        html: msg.html,
+        sessionId: Date.now() + Math.random(),
+        closed: false,
+      });
+    } else if (msg.kind === "tkweb_send") {
+      if (tkwebHandlerRef.current) {
+        tkwebHandlerRef.current(msg.message);
+      } else {
+        pendingTkwebMsgsRef.current.push(msg.message);
+      }
+    } else if (msg.kind === "tkweb_closed") {
+      setDisplayState((prev) => (prev ? { ...prev, closed: true } : prev));
+    }
   }, []);
 
   // Initialize Pyodide
@@ -172,107 +214,37 @@ export function usePyRunner() {
     terminalRef.current = {
       pushToStdout: (parts) => {
         parts.forEach((part) => {
-          if (part.type === "show_image") {
-            const src = `data:image/${part.format};base64,${part.data}`;
-            setPlotSrcState(src);
-            setDisplayMode("image");
-            setDisplayState({ src });
-          } else if (part.type === "system") {
-            addConsoleEntry(part.text, "system");
-          } else if (part.type === "input_prompt") {
+          const classified = classifyPart(part, {
+            showSystemExit: false,
+            dropInputEcho: false,
+            preserveInputType: false,
+          });
+          if (classified.kind === "image") {
+            handleImagePart(classified.part);
+          } else if (classified.kind === "input_prompt") {
             if (stoppedRunIdRef.current !== activeRunIdRef.current) {
-              addConsoleEntry(part.text, "system");
+              addConsoleEntry(classified.text, "system");
               setWaitingForInput(true);
             }
-          } else if (part.type === "internal_error" || part.type === "stderr") {
-            if (part.text.includes("TqdmMonitorWarning")) return;
-            if (!part.text.trim()) return;
-            if (part.text.includes("SystemExit:")) return;
-
-            const isProgressBar = part.text.startsWith("\r");
-            const logType = isProgressBar ? "output" : "error";
-
-            addConsoleEntry(part.text, logType);
-
-            if (!isProgressBar) {
-              const matches = [...part.text.matchAll(/File "\/main\.py", line (\d+)/g)];
-              if (matches.length > 0) {
-                const lastMatch = matches[matches.length - 1];
-                setErrorLine(parseInt(lastMatch[1], 10));
+          } else if (classified.kind === "entry") {
+            addConsoleEntry(classified.text, classified.type);
+            if (classified.type === "error" && !classified.isProgress) {
+              const line = extractErrorLine(classified.text);
+              if (line !== null) {
+                setErrorLine(line);
               }
             }
-          } else {
-            addConsoleEntry(part.text, "output");
           }
         });
       },
-      handleUiMessage: (msg) => {
-        if (!msg || !msg.kind) return;
-
-        if (msg.kind === "pygame_init") {
-          setDisplayMode("pygame");
-          setDisplayState({
-            width: msg.width || 640,
-            height: msg.height || 480,
-            caption: msg.caption || "Pygame Window",
-          });
-        } else if (msg.kind === "pygame_caption") {
-          setDisplayState((prev) => (prev ? { ...prev, caption: msg.caption } : prev));
-        } else if (msg.kind === "pygame_frame" || msg.kind === "pygame_frame_rgba") {
-          if (frameHandlerRef.current) {
-            frameHandlerRef.current(msg);
-          } else {
-            if (pendingFrameRef.current?.bitmap) {
-              pendingFrameRef.current.bitmap.close();
-            }
-            pendingFrameRef.current = msg;
-          }
-        } else if (msg.kind === "pygame_sound") {
-          playBase64Audio(msg.data, msg.volume, msg.loops);
-        } else if (msg.kind === "bt_init") {
-          pendingTurtleCmdsRef.current = msg.command ? [msg.command] : [];
-          setDisplayMode("turtle");
-          setDisplayState({
-            html: msg.html,
-            title: msg.title || "Basthon Turtle",
-            sessionId: Date.now() + Math.random(),
-          });
-        } else if (msg.kind === "bt_title") {
-          setDisplayState((prev) =>
-            prev ? { ...prev, title: msg.title || "Basthon Turtle" } : prev
-          );
-        } else if (msg.kind === "bt_command") {
-          if (turtleHandlerRef.current) {
-            turtleHandlerRef.current(msg.command);
-          } else {
-            pendingTurtleCmdsRef.current.push(msg.command);
-          }
-        } else if (msg.kind === "tkweb_open") {
-          pendingTkwebMsgsRef.current = [];
-          setDisplayMode("tkinter");
-          setDisplayState({
-            cid: msg.cid,
-            html: msg.html,
-            sessionId: Date.now() + Math.random(),
-            closed: false,
-          });
-        } else if (msg.kind === "tkweb_send") {
-          if (tkwebHandlerRef.current) {
-            tkwebHandlerRef.current(msg.message);
-          } else {
-            pendingTkwebMsgsRef.current.push(msg.message);
-          }
-        } else if (msg.kind === "tkweb_closed") {
-          setDisplayState((prev) => (prev ? { ...prev, closed: true } : prev));
-        }
-      },
+      handleUiMessage,
       clearStdout: () => {
         setConsoleOutput([]);
         clearDisplay();
       },
       focusTerminal: () => inputRef.current?.focus(),
     };
-  }, [addConsoleEntry, clearDisplay]);
+  }, [addConsoleEntry, clearDisplay, handleImagePart, handleUiMessage]);
 
   const sendUiEvent = useCallback((event) => {
     pushUiEvent(event);
@@ -280,6 +252,10 @@ export function usePyRunner() {
 
   const runCode = async (codeString) => {
     if (isLoading || isRunning) return;
+    if (executionLock && !executionLock.tryAcquire("run")) {
+      addConsoleEntry("Wait for the shell command to finish.", "system");
+      return;
+    }
     const runId = ++activeRunIdRef.current;
     setIsRunning(true);
     setErrorLine(null);
@@ -293,7 +269,7 @@ export function usePyRunner() {
         () => terminalRef.current.focusTerminal(),
         (msg) => terminalRef.current.handleUiMessage(msg)
       );
-      if (!waitingForInput && stoppedRunIdRef.current !== runId) {
+      if (stoppedRunIdRef.current !== runId) {
         addConsoleEntry(">>> Completed", "system");
       }
     } catch (err) {
@@ -310,9 +286,11 @@ export function usePyRunner() {
         addConsoleEntry(errStr, "error");
       }
     } finally {
-      if (!waitingForInput && activeRunIdRef.current === runId) {
+      if (activeRunIdRef.current === runId) {
+        setWaitingForInput(false);
         setIsRunning(false);
       }
+      executionLock?.release("run");
     }
   };
 
@@ -357,6 +335,8 @@ export function usePyRunner() {
     registerFrameHandler,
     registerTurtleHandler,
     registerTkwebHandler,
+    handleImagePart,
+    handleUiMessage,
     sendUiEvent,
     setUiMouseState,
   };
