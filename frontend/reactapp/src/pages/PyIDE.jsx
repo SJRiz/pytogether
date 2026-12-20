@@ -1607,6 +1607,7 @@ export default function PyIDE({ groupId: propGroupId, projectId: propProjectId, 
       shell={shell}
       isLoading={runner.isLoading}
       isRunActive={executionOwner === "run" || runner.isRunning}
+      indentSize={pyEditor.indentSize}
       onOpenSyncTeaser={isGroupOwner ? () => handleOpenProTeaser('shell_sync') : null}
     />
   );

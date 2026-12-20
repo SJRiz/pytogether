@@ -155,3 +155,62 @@ export function cancelBuffer(state) {
     "KeyboardInterrupt"
   );
 }
+
+// Pure Tab / Shift+Tab indentation helper for the shell textarea.
+// Indents at cursor (or all lines in a multi-line selection) by `indentSize`
+// spaces, and outdents current/selected lines on Shift+Tab.
+export function applyTabIndent(
+  value,
+  selectionStart,
+  selectionEnd,
+  { shiftKey = false, indentSize = 4 } = {}
+) {
+  const indent = " ".repeat(indentSize);
+  const start = selectionStart ?? 0;
+  const end = selectionEnd ?? start;
+  const selected = value.slice(start, end);
+
+  if (!shiftKey && !selected.includes("\n")) {
+    const nextValue = value.slice(0, start) + indent + value.slice(end);
+    const nextPos = start + indent.length;
+    return { value: nextValue, selectionStart: nextPos, selectionEnd: nextPos };
+  }
+
+  const lineStart = start === 0 ? 0 : value.lastIndexOf("\n", start - 1) + 1;
+  const effectiveEnd = end > start && value[end - 1] === "\n" ? end - 1 : end;
+  const lineEndIdx = value.indexOf("\n", effectiveEnd);
+  const lineEnd = lineEndIdx === -1 ? value.length : lineEndIdx;
+  const lines = value.slice(lineStart, lineEnd).split("\n");
+
+  if (!shiftKey) {
+    const indented = lines.map((l) => indent + l);
+    const nextValue =
+      value.slice(0, lineStart) + indented.join("\n") + value.slice(lineEnd);
+    return {
+      value: nextValue,
+      selectionStart: start + indent.length,
+      selectionEnd: end + indent.length * lines.length,
+    };
+  }
+
+  let firstRemoved = 0;
+  let totalRemoved = 0;
+  const outdented = lines.map((l, idx) => {
+    let removed = 0;
+    if (l.startsWith("\t")) {
+      removed = 1;
+    } else {
+      const leadingSpaces = l.match(/^ */)[0].length;
+      removed = Math.min(leadingSpaces, indentSize);
+    }
+    if (idx === 0) firstRemoved = removed;
+    totalRemoved += removed;
+    return l.slice(removed);
+  });
+
+  const nextValue =
+    value.slice(0, lineStart) + outdented.join("\n") + value.slice(lineEnd);
+  const nextStart = Math.max(lineStart, start - firstRemoved);
+  const nextEnd = Math.max(nextStart, end - totalRemoved);
+  return { value: nextValue, selectionStart: nextStart, selectionEnd: nextEnd };
+}

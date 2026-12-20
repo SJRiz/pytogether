@@ -8,6 +8,7 @@ import {
   historyPrev,
   historyNext,
   cancelBuffer,
+  applyTabIndent,
   TRANSCRIPT_CAP,
 } from "./shellState.js";
 import { createExecutionLock } from "./executionLock.js";
@@ -165,4 +166,49 @@ test("consoleParts classifyPart parameterizes SystemExit and input echo, and app
     12
   );
   assert.equal(extractErrorLine('File "<shell>", line 1, in <module>'), null);
+});
+
+test("applyTabIndent indents and outdents single-line and multi-line selections cleanly", () => {
+  // Single cursor insert at start of line
+  assert.deepEqual(applyTabIndent("return 1", 0, 0, { indentSize: 4 }), {
+    value: "    return 1",
+    selectionStart: 4,
+    selectionEnd: 4,
+  });
+
+  // Respects 2-space indentSize
+  assert.deepEqual(applyTabIndent("pass", 0, 0, { indentSize: 2 }), {
+    value: "  pass",
+    selectionStart: 2,
+    selectionEnd: 2,
+  });
+
+  // Shift+Tab outdent single line (exact & partial spaces & end-of-line caret)
+  assert.deepEqual(
+    applyTabIndent("    return 1", 12, 12, { shiftKey: true, indentSize: 4 }),
+    { value: "return 1", selectionStart: 8, selectionEnd: 8 }
+  );
+  assert.deepEqual(
+    applyTabIndent("  return 1", 1, 1, { shiftKey: true, indentSize: 4 }),
+    { value: "return 1", selectionStart: 0, selectionEnd: 0 }
+  );
+
+  // Multi-line selection Tab indent and Shift+Tab outdent
+  const multi = "def f():\nx = 1\nreturn x";
+  const indented = applyTabIndent(multi, 9, multi.length, { indentSize: 4 });
+  assert.equal(indented.value, "def f():\n    x = 1\n    return x");
+  assert.equal(indented.selectionStart, 13);
+  assert.equal(indented.selectionEnd, indented.value.length);
+
+  const outdented = applyTabIndent(
+    indented.value,
+    indented.selectionStart,
+    indented.selectionEnd,
+    { shiftKey: true, indentSize: 4 }
+  );
+  assert.deepEqual(outdented, {
+    value: multi,
+    selectionStart: 9,
+    selectionEnd: multi.length,
+  });
 });

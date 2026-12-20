@@ -1,22 +1,35 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { ArrowDown, RefreshCw, Send, Square } from "lucide-react";
 import ConsoleEntry from "./ConsoleEntry";
+import { applyTabIndent } from "../pyrunner/shell/shellState";
 
 export default function ShellPane({
   shell,
   isLoading = false,
   isRunActive = false,
+  indentSize = 4,
   onOpenSyncTeaser = null,
 }) {
   const [line, setLine] = useState("");
   const containerRef = useRef(null);
   const scrollRef = useRef(null);
   const atBottomRef = useRef(true);
+  const pendingSelectionRef = useRef(null);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const { state } = shell;
 
   const isInputDisabled =
     isLoading || isRunActive || (state.busy && !state.waitingForInput);
+
+  // Restore caret/selection after programmatic edits (e.g., Tab / Shift+Tab)
+  useLayoutEffect(() => {
+    const pending = pendingSelectionRef.current;
+    const el = shell.inputRef.current;
+    if (pending && el) {
+      pendingSelectionRef.current = null;
+      el.setSelectionRange(pending.start, pending.end);
+    }
+  }, [line, shell.inputRef]);
 
   // Auto-resize textarea to match single or multi-line content
   useEffect(() => {
@@ -76,6 +89,21 @@ export default function ShellPane({
   };
 
   const onKeyDown = (e) => {
+    if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey && !state.waitingForInput) {
+      e.preventDefault();
+      const target = e.currentTarget;
+      const res = applyTabIndent(line, target.selectionStart, target.selectionEnd, {
+        shiftKey: e.shiftKey,
+        indentSize,
+      });
+      pendingSelectionRef.current = {
+        start: res.selectionStart,
+        end: res.selectionEnd,
+      };
+      setLine(res.value);
+      return;
+    }
+
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       submitCurrentLine();
