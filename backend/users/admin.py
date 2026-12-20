@@ -24,9 +24,9 @@ class UserAdmin(BaseUserAdmin):
 
 @admin.register(ProWaitlistSignup)
 class ProWaitlistSignupAdmin(admin.ModelAdmin):
-    list_display = ("email", "user", "role", "student_count_band", "source", "consented_at", "created_at")
-    list_filter = ("role", "student_count_band", "source")
-    search_fields = ("email", "user__email", "feature_request")
+    list_display = ("email", "user", "plan_interest", "role", "student_count_band", "source", "consented_at", "created_at")
+    list_filter = ("plan_interest", "role", "student_count_band", "source")
+    search_fields = ("email", "user__email", "feature_request", "classrooms_context")
     raw_id_fields = ("user",)
     ordering = ("-created_at",)
     readonly_fields = ("consented_at", "created_at", "updated_at")
