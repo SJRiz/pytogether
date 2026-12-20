@@ -43,6 +43,16 @@ class ProWaitlistSerializer(serializers.Serializer):
         max_length=2000,
         default="",
     )
+    plan_interest = serializers.ChoiceField(
+        choices=[c[0] for c in ProWaitlistSignup.PLAN_INTEREST_CHOICES],
+        required=True,
+    )
+    classrooms_context = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=500,
+        default="",
+    )
     source = serializers.ChoiceField(
         choices=[c[0] for c in ProWaitlistSignup.SOURCE_CHOICES],
         required=False,
@@ -67,6 +77,10 @@ class ProWaitlistSerializer(serializers.Serializer):
         else:
             attrs["student_count_band"] = attrs.get("student_count_band") or None
         attrs["feature_request"] = (attrs.get("feature_request") or "").strip()
+        if attrs.get("plan_interest") == "pro":
+            attrs["classrooms_context"] = ""
+        else:
+            attrs["classrooms_context"] = (attrs.get("classrooms_context") or "").strip()
         if not attrs.get("source"):
             attrs["source"] = "pro_page"
         return attrs

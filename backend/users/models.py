@@ -71,6 +71,11 @@ class ProWaitlistSignup(models.Model):
         ("footer", "Footer"),
         ("nav", "Navbar"),
     ]
+    PLAN_INTEREST_CHOICES = [
+        ("pro", "Pro"),
+        ("classrooms", "Classrooms"),
+        ("both", "Both"),
+    ]
 
     email = models.EmailField(unique=True)
     user = models.OneToOneField(
@@ -83,6 +88,8 @@ class ProWaitlistSignup(models.Model):
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, blank=True, null=True)
     student_count_band = models.CharField(max_length=10, choices=STUDENT_BAND_CHOICES, blank=True, null=True)
     feature_request = models.TextField(blank=True, default="")
+    plan_interest = models.CharField(max_length=16, choices=PLAN_INTEREST_CHOICES, default="pro")
+    classrooms_context = models.TextField(blank=True, default="")
     source = models.CharField(max_length=32, choices=SOURCE_CHOICES, default="pro_page")
     consented_at = models.DateTimeField()
     created_at = models.DateTimeField(auto_now_add=True)

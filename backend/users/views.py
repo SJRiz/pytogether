@@ -325,6 +325,8 @@ def pro_waitlist(request):
             role=data["role"],
             student_count_band=data["student_count_band"],
             feature_request=data["feature_request"],
+            plan_interest=data["plan_interest"],
+            classrooms_context=data["classrooms_context"],
             source=data["source"],
             consented_at=timezone.now(),
         )
