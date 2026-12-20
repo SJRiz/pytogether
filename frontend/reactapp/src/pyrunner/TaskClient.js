@@ -29,7 +29,7 @@ export function stopUiTask() {
   }
 }
 
-export async function runCodeTask(entry, outputCallback, inputCallback, uiCallback) {
+export async function runTask(workerMethod, entry, outputCallback, inputCallback, uiCallback) {
   let running = true;
   const runId = typeof crypto !== "undefined" && crypto.randomUUID
     ? crypto.randomUUID()
@@ -53,7 +53,7 @@ export async function runCodeTask(entry, outputCallback, inputCallback, uiCallba
 
   try {
     return await taskClient.call(
-      taskClient.workerProxy.runCode,
+      workerMethod,
       entry,
       Comlink.proxy(wrappedOutputCallback),
       Comlink.proxy(inputCallback),
@@ -74,4 +74,28 @@ export async function runCodeTask(entry, outputCallback, inputCallback, uiCallba
     running = false;
     currentRunId = null;
   }
+}
+
+export function runCodeTask(entry, outputCallback, inputCallback, uiCallback) {
+  return runTask(
+    taskClient.workerProxy.runCode,
+    entry,
+    outputCallback,
+    inputCallback,
+    uiCallback
+  );
+}
+
+export function runShellChunkTask(entry, outputCallback, inputCallback, uiCallback) {
+  return runTask(
+    taskClient.workerProxy.runShellChunk,
+    entry,
+    outputCallback,
+    inputCallback,
+    uiCallback
+  );
+}
+
+export function getShellStatus(source) {
+  return taskClient.workerProxy.shellStatus(source);
 }

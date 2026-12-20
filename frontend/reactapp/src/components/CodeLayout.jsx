@@ -6,6 +6,10 @@ export default function CodeLayout({
   headerContent,
   editorContent,
   consoleContent,
+  consoleHeaderContent,
+  consoleBodyOverride,
+  shellContent = null,
+  isShellActive = false,
   chatContent,
   chatInputContent,
   plotContent,
@@ -19,9 +23,12 @@ export default function CodeLayout({
   connectionText = "Connected",
   isLoading,
   isRunning,
+  isRunDisabled = false,
+  runDisabledTitle = "Wait for current execution to finish",
   onRun,
   onStop,
   onClearConsole,
+  clearButtonTitle = "Clear Console",
   showTimestamps,
   onToggleTimestamps,
   connectedUsers = [],
@@ -55,6 +62,10 @@ export default function CodeLayout({
   const [showConsole, setShowConsole] = useState(true);
 
   const downloadMenuRef = useRef(null);
+  const consolePaneRef = useRef(null);
+  const bottomPaneRef = useRef(null);
+  const consoleWidthRef = useRef(consoleWidth);
+  const bottomPaneHeightRef = useRef(bottomPaneHeight);
   const consoleScrollRef = useRef(null);
   const consoleAtBottomRef = useRef(true);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
@@ -116,12 +127,13 @@ export default function CodeLayout({
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   };
 
+  const hasConsoleOverride = Boolean(consoleBodyOverride) || (Boolean(shellContent) && isShellActive);
   useEffect(() => {
     const el = consoleScrollRef.current;
-    if (el && consoleAtBottomRef.current) {
+    if (!hasConsoleOverride && el && consoleAtBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [consoleContent]);
+  }, [consoleContent, hasConsoleOverride]);
 
   useEffect(() => {
     if (showChat) {
@@ -167,19 +179,41 @@ export default function CodeLayout({
   const handleMouseDown = (e) => {
     setIsDragging(true);
     dragStartX.current = e.clientX;
-    dragStartWidth.current = consoleWidth;
+    dragStartWidth.current = consoleWidthRef.current;
     e.preventDefault();
   };
 
   useEffect(() => {
-    const handleMouseMove = (e) => {
-      if (!isDragging) return;
-      const deltaX = dragStartX.current - e.clientX;
+    let rafId = null;
+    let latestClientX = dragStartX.current;
+
+    const applyWidth = () => {
+      rafId = null;
+      const deltaX = dragStartX.current - latestClientX;
       const maxW = Math.max(400, window.innerWidth - 240);
       const newWidth = Math.max(200, Math.min(maxW, dragStartWidth.current + deltaX));
-      setConsoleWidth(newWidth);
+      consoleWidthRef.current = newWidth;
+      if (consolePaneRef.current) {
+        consolePaneRef.current.style.width = `${newWidth}px`;
+      }
     };
-    const handleMouseUp = () => setIsDragging(false);
+
+    const handleMouseMove = (e) => {
+      if (!isDragging) return;
+      latestClientX = e.clientX;
+      if (rafId === null) {
+        rafId = requestAnimationFrame(applyWidth);
+      }
+    };
+
+    const handleMouseUp = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        applyWidth();
+      }
+      setConsoleWidth(consoleWidthRef.current);
+      setIsDragging(false);
+    };
 
     if (isDragging) {
       document.addEventListener('mousemove', handleMouseMove);
@@ -189,6 +223,7 @@ export default function CodeLayout({
       document.body.style.userSelect = 'none';
     }
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mouseup', handleMouseUp);
       window.removeEventListener('blur', handleMouseUp);
@@ -201,19 +236,41 @@ export default function CodeLayout({
   const handleVerticalMouseDown = (e) => {
     setIsDraggingVertical(true);
     dragStartY.current = e.clientY;
-    dragStartHeight.current = bottomPaneHeight;
+    dragStartHeight.current = bottomPaneHeightRef.current;
     e.preventDefault();
   };
 
   useEffect(() => {
-    const handleMouseMove = (e) => {
-      if (!isDraggingVertical) return;
-      const deltaY = dragStartY.current - e.clientY;
+    let rafId = null;
+    let latestClientY = dragStartY.current;
+
+    const applyHeight = () => {
+      rafId = null;
+      const deltaY = dragStartY.current - latestClientY;
       const maxH = Math.max(240, window.innerHeight - 160);
       const newHeight = Math.max(100, Math.min(maxH, dragStartHeight.current + deltaY));
-      setBottomPaneHeight(newHeight);
+      bottomPaneHeightRef.current = newHeight;
+      if (bottomPaneRef.current) {
+        bottomPaneRef.current.style.height = `${newHeight}px`;
+      }
     };
-    const handleMouseUp = () => setIsDraggingVertical(false);
+
+    const handleMouseMove = (e) => {
+      if (!isDraggingVertical) return;
+      latestClientY = e.clientY;
+      if (rafId === null) {
+        rafId = requestAnimationFrame(applyHeight);
+      }
+    };
+
+    const handleMouseUp = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        applyHeight();
+      }
+      setBottomPaneHeight(bottomPaneHeightRef.current);
+      setIsDraggingVertical(false);
+    };
 
     if (isDraggingVertical) {
       document.addEventListener('mousemove', handleMouseMove);
@@ -223,6 +280,7 @@ export default function CodeLayout({
       document.body.style.userSelect = 'none';
     }
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mouseup', handleMouseUp);
       window.removeEventListener('blur', handleMouseUp);
@@ -337,9 +395,10 @@ export default function CodeLayout({
               <button onClick={onStop} className="flex items-center space-x-1 md:space-x-2 px-2 md:px-4 py-1.5 md:py-2 bg-red-600 rounded-lg hover:bg-red-700 transition-colors text-sm md:text-base" title="Stop Execution"><X className="h-4 w-4" /><span className="hidden sm:inline">Stop</span></button>
             ) : (
               <button
-                onClick={() => { setShowConsole(true); onRun(); }}
-                className="flex items-center space-x-1 md:space-x-2 px-2 md:px-4 py-1.5 md:py-2 bg-green-600 rounded-lg hover:bg-green-700 transition-colors text-sm md:text-base"
-                title="Run Code"
+                onClick={() => { if (isRunDisabled) return; setShowConsole(true); onRun(); }}
+                disabled={isRunDisabled}
+                className="flex items-center space-x-1 md:space-x-2 px-2 md:px-4 py-1.5 md:py-2 bg-green-600 rounded-lg hover:bg-green-700 disabled:bg-gray-600 disabled:opacity-60 disabled:cursor-not-allowed transition-colors text-sm md:text-base"
+                title={isRunDisabled ? runDisabledTitle : "Run Code"}
               >
                 <Play className="h-4 w-4" />
                 <span className="hidden sm:inline">Run</span>
@@ -423,62 +482,85 @@ export default function CodeLayout({
             </div>
           )}
 
-          <div className="flex flex-col bg-gray-850 h-full min-w-0 min-h-0" style={{ width: isMobile ? '100%' : `${consoleWidth}px` }}>
-            <div className="bg-gray-800 px-3 md:px-4 py-2 border-b border-gray-700 flex items-center justify-between flex-shrink-0">
-              <div className="flex items-center space-x-2">
-                <Terminal className="h-4 w-4 text-gray-400" />
-                <h2 className="text-xs md:text-sm font-medium text-gray-300">Console</h2>
-                {inputContent && <span className="text-xs text-blue-400 animate-pulse">Waiting...</span>}
+          <div ref={consolePaneRef} className="@container flex flex-col bg-gray-850 h-full min-w-0 min-h-0" style={{ width: isMobile ? '100%' : `${consoleWidthRef.current}px` }}>
+            <div className="bg-gray-800 px-1.5 @[280px]:px-3 @[360px]:px-4 py-2 border-b border-gray-700 flex items-center justify-between gap-1 flex-shrink-0 overflow-hidden">
+              <div className="flex items-center space-x-1.5 @[280px]:space-x-2 min-w-0 flex-shrink-0">
+                {consoleHeaderContent || (
+                  <>
+                    <Terminal className="h-4 w-4 text-gray-400 flex-shrink-0" />
+                    <h2 className="text-xs md:text-sm font-medium text-gray-300 truncate">Console</h2>
+                  </>
+                )}
+                {!hasConsoleOverride && inputContent && (
+                  <span className="hidden @[280px]:inline text-xs text-blue-400 animate-pulse">Waiting...</span>
+                )}
               </div>
-              <div className="flex items-center">
+              <div className="flex items-center flex-shrink-0">
                 {consoleProControl}
                 {onToggleTimestamps && (
                   <button
                     onClick={onToggleTimestamps}
-                    className={`p-1 hover:bg-gray-700 rounded ${showTimestamps ? 'text-blue-400' : 'text-gray-400'}`}
+                    className={`p-0.5 @[260px]:p-1 hover:bg-gray-700 rounded ${showTimestamps ? 'text-blue-400' : 'text-gray-400'}`}
                     title={showTimestamps ? 'Hide Timestamps' : 'Show Timestamps'}
                   >
-                    <Clock className="h-4 w-4" />
+                    <Clock className="h-3.5 w-3.5 @[260px]:h-4 @[260px]:w-4" />
                   </button>
                 )}
-                <button onClick={() => { setShowChat(!showChat); if (!showChat) setShowPlot(false); }} className={`p-1 hover:bg-gray-700 rounded relative ${showChat ? 'text-blue-400' : 'text-gray-400'}`} title={showChat ? 'Hide Chat' : 'Show Chat'}>
-                  <MessageSquare className="h-4 w-4" />
+                <button onClick={() => { setShowChat(!showChat); if (!showChat) setShowPlot(false); }} className={`p-0.5 @[260px]:p-1 hover:bg-gray-700 rounded relative ${showChat ? 'text-blue-400' : 'text-gray-400'}`} title={showChat ? 'Hide Chat' : 'Show Chat'}>
+                  <MessageSquare className="h-3.5 w-3.5 @[260px]:h-4 @[260px]:w-4" />
                   {hasUnread && !showChat && (
                     <span className="absolute top-0 right-0 h-2 w-2 rounded-full bg-red-500 border border-gray-800 transform translate-x-1/4 -translate-y-1/4"></span>
                   )}
                 </button>
-                <button onClick={() => { setShowPlot(!showPlot); if (!showPlot) setShowChat(false); }} className={`p-1 hover:bg-gray-700 rounded ${showPlot ? 'text-blue-400' : 'text-gray-400'}`} title={showPlot ? `Hide ${displayTitle}` : `Show ${displayTitle}`}>
-                  <Eye className="h-4 w-4" />
+                <button onClick={() => { setShowPlot(!showPlot); if (!showPlot) setShowChat(false); }} className={`p-0.5 @[260px]:p-1 hover:bg-gray-700 rounded ${showPlot ? 'text-blue-400' : 'text-gray-400'}`} title={showPlot ? `Hide ${displayTitle}` : `Show ${displayTitle}`}>
+                  <Eye className="h-3.5 w-3.5 @[260px]:h-4 @[260px]:w-4" />
                 </button>
-                <button onClick={onClearConsole} className="p-1 hover:bg-gray-700 rounded text-gray-400 hover:text-red-400" title="Clear Console">
-                  <Trash2 className="h-4 w-4" />
+                <button onClick={onClearConsole} className="p-0.5 @[260px]:p-1 hover:bg-gray-700 rounded text-gray-400 hover:text-red-400" title={clearButtonTitle}>
+                  <Trash2 className="h-3.5 w-3.5 @[260px]:h-4 @[260px]:w-4" />
                 </button>
               </div>
             </div>
 
-            <div className="relative flex-1 min-h-0 flex flex-col">
-              <div ref={consoleScrollRef} onScroll={handleConsoleScroll} onWheel={cancelConsoleAutoScroll} onTouchStart={cancelConsoleAutoScroll} onMouseDown={cancelConsoleAutoScroll} className="flex-1 p-3 md:p-4 overflow-y-auto bg-gray-900 font-mono text-xs md:text-sm space-y-1 scrollbar-hide min-h-0" style={{ scrollbarWidth: 'none' }}>
-                {consoleContent}
+            {consoleBodyOverride ? (
+              <div className="relative flex-1 min-h-0 flex flex-col">
+                {consoleBodyOverride}
               </div>
+            ) : (
+              <>
+                <div className={hasConsoleOverride ? "hidden" : "flex flex-col flex-1 min-h-0"}>
+                  <div className="relative flex-1 min-h-0 flex flex-col">
+                    <div ref={consoleScrollRef} onScroll={handleConsoleScroll} onWheel={cancelConsoleAutoScroll} onTouchStart={cancelConsoleAutoScroll} onMouseDown={cancelConsoleAutoScroll} className="flex-1 p-3 md:p-4 overflow-y-auto bg-gray-900 font-mono text-xs md:text-sm space-y-1 scrollbar-hide min-h-0" style={{ scrollbarWidth: 'none' }}>
+                      {consoleContent}
+                    </div>
 
-              {showScrollToBottom && (
-                <button
-                  onClick={scrollConsoleToBottom}
-                  className="absolute bottom-3 right-3 z-10 flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-blue-600/90 hover:bg-blue-500 text-white text-xs shadow-lg backdrop-blur-sm transition-colors"
-                  title="Scroll to Bottom"
-                >
-                  <ArrowDown className="h-3.5 w-3.5" />
-                  <span>Latest</span>
-                </button>
-              )}
-            </div>
+                    {showScrollToBottom && (
+                      <button
+                        onClick={scrollConsoleToBottom}
+                        className="absolute bottom-3 right-3 z-10 flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-blue-600/90 hover:bg-blue-500 text-white text-xs shadow-lg backdrop-blur-sm transition-colors"
+                        title="Scroll to Bottom"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                        <span>Latest</span>
+                      </button>
+                    )}
+                  </div>
 
-            <div className="flex-shrink-0" ref={inputContainerRef}>
-              {inputContent}
-            </div>
+                  <div className="flex-shrink-0" ref={inputContainerRef}>
+                    {inputContent}
+                  </div>
+                </div>
+
+                {shellContent && (
+                  <div className={isShellActive ? "relative flex-1 min-h-0 flex flex-col" : "hidden"}>
+                    {shellContent}
+                  </div>
+                )}
+              </>
+            )}
 
             {showPlot && (
               <div
+                ref={isPlotExpanded ? undefined : bottomPaneRef}
                 className={
                   isPlotExpanded
                     ? "fixed inset-4 md:inset-8 z-40 rounded-lg border border-gray-600 shadow-2xl flex flex-col bg-gray-900 min-w-0 min-h-0"
@@ -487,7 +569,7 @@ export default function CodeLayout({
                 style={
                   isPlotExpanded
                     ? undefined
-                    : { height: isMobile ? '300px' : `${bottomPaneHeight}px`, maxHeight: isMobile ? undefined : 'calc(100% - 88px)' }
+                    : { height: isMobile ? '300px' : `${bottomPaneHeightRef.current}px`, maxHeight: isMobile ? undefined : 'calc(100% - 88px)' }
                 }
               >
                 {!isMobile && !isPlotExpanded && (
@@ -525,7 +607,7 @@ export default function CodeLayout({
             )}
 
             {showChat && (
-              <div className="border-t border-gray-700 flex flex-col flex-shrink-0 relative group min-w-0 min-h-0" style={{ height: isMobile ? '300px' : `${bottomPaneHeight}px`, maxHeight: isMobile ? undefined : 'calc(100% - 88px)', display: 'flex' }}>
+              <div ref={bottomPaneRef} className="border-t border-gray-700 flex flex-col flex-shrink-0 relative group min-w-0 min-h-0" style={{ height: isMobile ? '300px' : `${bottomPaneHeightRef.current}px`, maxHeight: isMobile ? undefined : 'calc(100% - 88px)', display: 'flex' }}>
                 {!isMobile && (
                   <div
                     className={`absolute top-0 left-0 right-0 h-1 -mt-0.5 bg-gray-700 hover:bg-blue-500 cursor-ns-resize z-50 transition-colors duration-200 ${isDraggingVertical ? 'bg-blue-500' : ''}`}

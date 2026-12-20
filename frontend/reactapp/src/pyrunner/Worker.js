@@ -13,6 +13,8 @@ import bridgePy from "./shims/_pytogether_bridge.py?raw";
 import pygameBridgePy from "./shims/pygame_bridge.py?raw";
 import basthonTurtleTransportPy from "./shims/basthon_turtle_transport.py?raw";
 import tkinterWebBridgePy from "./shims/tkinter_web_bridge.py?raw";
+import { SHELL_PYTHON } from "./shell/shellPython.js";
+import { makeExecuteInWorker } from "./shell/runShellChunk.js";
 
 const PYTHON_RUNNER_WRAPPER = `
 from python_runner import PyodideRunner
@@ -31,6 +33,18 @@ import asyncio
 import builtins
 import collections.abc
 import time
+
+def _guarded_os_exit(status=0):
+    raise SystemExit(
+        f"os._exit({status}) is disabled in browser Python; interpreter kept alive"
+    )
+
+os._exit = _guarded_os_exit
+try:
+    import posix as _posix_mod
+    _posix_mod._exit = _guarded_os_exit
+except Exception:
+    pass
 
 warnings.filterwarnings(
     "ignore",
@@ -139,6 +153,33 @@ def patched_output(self, *args, **kwargs):
     original_output(*args, **kwargs)
 
 default_runner.output = types.MethodType(patched_output, default_runner)
+
+_EOF_SENTINEL = "\\x04__PYTOGETHER_EOF__"
+
+def _patched_runner_readline(self, n=-1, prompt=""):
+    if not self.line and n:
+        try:
+            value = self.callback("input", prompt=prompt)
+        except Exception as e:
+            if hasattr(e, "js_error"):
+                self.pyodide_error(e)
+            raise
+        if value == _EOF_SENTINEL + "\\n" or value == _EOF_SENTINEL:
+            raise EOFError("EOF when reading a line")
+        if not isinstance(value, str):
+            value = self.non_str_input(value) or ""
+        if not value.endswith("\\n"):
+            value += "\\n"
+        self.output("input", value)
+        self.line = value
+
+    if n < 0 or n > len(self.line):
+        n = len(self.line)
+    to_return = self.line[:n]
+    self.line = self.line[n:]
+    return to_return
+
+default_runner.readline = types.MethodType(_patched_runner_readline, default_runner)
 
 def _has_module(name):
     try:
@@ -282,8 +323,20 @@ class _TopLevelAsyncioRunRewriter(ast.NodeTransformer):
         ast.copy_location(await_node, node)
         return await_node
 
-def _maybe_rewrite_asyncio_run(source_code, filename):
-    if "asyncio" not in source_code and "run" not in source_code:
+def _maybe_rewrite_asyncio_run(
+    source_code,
+    filename,
+    mode="exec",
+    extra_asyncio_aliases=None,
+    extra_run_aliases=None,
+    lineno_offset=0,
+):
+    tokens = {"asyncio", "run"}
+    if extra_asyncio_aliases:
+        tokens.update(extra_asyncio_aliases)
+    if extra_run_aliases:
+        tokens.update(extra_run_aliases)
+    if not any(tok in source_code for tok in tokens):
         return None
     try:
         tree = ast.parse(source_code, filename=filename, mode="exec")
@@ -291,6 +344,10 @@ def _maybe_rewrite_asyncio_run(source_code, filename):
         return None
     collector = _AsyncioAliasCollector()
     collector.visit(tree)
+    if extra_asyncio_aliases:
+        collector.asyncio_aliases.update(extra_asyncio_aliases)
+    if extra_run_aliases:
+        collector.run_aliases.update(extra_run_aliases)
     rewriter = _TopLevelAsyncioRunRewriter(
         collector.asyncio_aliases,
         collector.run_aliases,
@@ -298,11 +355,15 @@ def _maybe_rewrite_asyncio_run(source_code, filename):
     new_tree = rewriter.visit(tree)
     if not rewriter.changed:
         return None
+    if mode == "single":
+        new_tree = ast.Interactive(body=new_tree.body)
     ast.fix_missing_locations(new_tree)
+    if lineno_offset:
+        ast.increment_lineno(new_tree, lineno_offset)
     return compile(
         new_tree,
         filename,
-        "exec",
+        mode,
         flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT,
         dont_inherit=True,
     )
@@ -571,8 +632,8 @@ const reloader = new PyodideFatalErrorReloader(async () => {
   await pyodide.loadPackage("micropip");
   const micropip = pyodide.pyimport("micropip");
 
-  console.log("Installing python_runner...");
-  await micropip.install("python_runner");
+  console.log("Installing python_runner==0.6.1...");
+  await micropip.install("python_runner==0.6.1");
 
   console.log("Installing colorama...");
   await micropip.install("colorama");
@@ -607,7 +668,7 @@ const reloader = new PyodideFatalErrorReloader(async () => {
   `);
 
   installShims(pyodide);
-  pyodide.runPython(PYTHON_RUNNER_WRAPPER);
+  pyodide.runPython(PYTHON_RUNNER_WRAPPER + "\n" + SHELL_PYTHON);
 
   console.log("Installation complete.");
   return pyodide;
@@ -619,103 +680,49 @@ async function init() {
   });
 }
 
-const runCode = pyodideExpose(
-  async function (extras, entry, outputCallback, inputCallback, uiCallback, uiMeta) {
-    let outputPromise = Promise.resolve();
-    const callback = makeRunnerCallback(extras, {
-      input: () => inputCallback(),
-      output: (parts) => {
-        const next = Promise.resolve(outputCallback(parts));
-        outputPromise = Promise.all([outputPromise, next]);
-      },
-    });
+const executeInWorker = makeExecuteInWorker({
+  reloader,
+  makeRunnerCallback,
+  createBridgeForRun,
+});
 
-    globalThis.__pytogetherBridge = createBridgeForRun(extras, uiCallback, uiMeta);
-
-    return await reloader.withPyodide(async (pyodide) => {
-      if (extras.interruptBuffer) {
-        pyodide.setInterruptBuffer(extras.interruptBuffer);
-      }
-
-      const detectSpecial = pyodide.globals.get("_detect_special_packages");
-      const specialPkgsProxy = detectSpecial(entry.input);
-      const specialPkgs = specialPkgsProxy?.toJs ? specialPkgsProxy.toJs() : [];
-      if (typeof specialPkgsProxy?.destroy === "function") specialPkgsProxy.destroy();
-
-      if (specialPkgs.length > 0) {
-        const micropip = pyodide.pyimport("micropip");
-        try {
-          for (const pkg of specialPkgs) {
-            outputCallback([{ type: "system", text: `Installing ${pkg} (first run only)...` }]);
-            await micropip.install(pkg);
-          }
-          pyodide.runPython("import importlib; importlib.invalidate_caches()");
-        } finally {
-          if (typeof micropip?.destroy === "function") micropip.destroy();
-        }
-      }
-
-      const ensureGuiBridges = pyodide.globals.get("_ensure_gui_bridges");
-      ensureGuiBridges();
-
-      const pyodide_worker_runner = pyodide.pyimport("pyodide_worker_runner");
-      try {
-        await pyodide_worker_runner.install_imports(
-          entry.input,
-          (eventType, data) => {
-            if (eventType === "loading_one") {
-              const pkg = typeof data?.get === "function" ? data.get("package") : data?.package;
-              if (pkg === "pygame-ce") {
-                outputCallback([{ type: "system", text: "Installing pygame-ce (first run only)..." }]);
-              }
-            }
-          }
-        );
-      } catch (e) {
-        console.error("Failed to install imports:", e);
-      }
-
-      const check_entry = pyodide.globals.get("check_entry");
-      const cancel_active_task = pyodide.globals.get("_cancel_active_task");
-      let cancelSignalled = false;
-      const watchdogId = setInterval(() => {
-        if (!cancelSignalled && globalThis.__pytogetherBridge.isInterrupted()) {
-          cancelSignalled = true;
-          globalThis.__pytogetherBridge.clearInterruptBuffer();
-          try {
-            cancel_active_task();
-          } catch (e) {
-            console.error("Failed to cancel async task:", e);
-          }
-        }
-      }, 25);
-
-      try {
-        const result = await check_entry(entry, callback);
-        await outputPromise;
-        await globalThis.__pytogetherBridge.flushUi();
-        if (result && typeof result.toJs === "function") {
-          const converted = result.toJs({ dict_converter: Object.fromEntries });
-          if (typeof result.destroy === "function") {
-            result.destroy();
-          }
-          return converted;
-        }
-        return result;
-      } finally {
-        clearInterval(watchdogId);
-        if (typeof cancel_active_task?.destroy === "function") {
-          cancel_active_task.destroy();
-        }
-        if (typeof check_entry?.destroy === "function") {
-          check_entry.destroy();
-        }
-        if (extras.interruptBuffer) {
-          pyodide.setInterruptBuffer(undefined);
-        }
-      }
-    });
-  }
+const runCode = pyodideExpose((extras, entry, outputCallback, inputCallback, uiCallback, uiMeta) =>
+  executeInWorker(
+    "check_entry",
+    entry,
+    entry.input,
+    extras,
+    outputCallback,
+    inputCallback,
+    uiCallback,
+    uiMeta
+  )
 );
 
-Comlink.expose({ init, runCode });
+const runShellChunk = pyodideExpose((extras, entry, outputCallback, inputCallback, uiCallback, uiMeta) =>
+  executeInWorker(
+    "check_shell_chunk",
+    entry.input,
+    entry.input,
+    extras,
+    outputCallback,
+    inputCallback,
+    uiCallback,
+    uiMeta
+  )
+);
+
+async function shellStatus(source) {
+  return await reloader.withPyodide(async (pyodide) => {
+    const fn = pyodide.globals.get("shell_status");
+    try {
+      return fn(source);
+    } finally {
+      if (typeof fn?.destroy === "function") {
+        fn.destroy();
+      }
+    }
+  });
+}
+
+Comlink.expose({ init, runCode, runShellChunk, shellStatus });

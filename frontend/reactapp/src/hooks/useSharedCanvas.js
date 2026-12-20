@@ -249,11 +249,23 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
     ctxRef.current.lineCap = 'round';
     ctxRef.current.lineJoin = 'round';
 
+    let resizeRafId = null;
+    let pendingW = 0;
+    let pendingH = 0;
+
     const resizeObserver = new ResizeObserver(entries => {
       const { width, height } = entries[0].contentRect;
-      canvas.width = width;
-      canvas.height = height;
-      redrawAll();
+      pendingW = Math.round(width);
+      pendingH = Math.round(height);
+      if (resizeRafId !== null) return;
+      resizeRafId = requestAnimationFrame(() => {
+        resizeRafId = null;
+        if (pendingW <= 0 || pendingH <= 0) return;
+        if (canvas.width === pendingW && canvas.height === pendingH) return;
+        canvas.width = pendingW;
+        canvas.height = pendingH;
+        redrawAllRef.current();
+      });
     });
 
     resizeObserver.observe(container);
@@ -273,6 +285,7 @@ export function useSharedCanvas(ydocRef, awarenessRef, isConnected, isSynced, do
     redrawAll();
 
     return () => {
+      if (resizeRafId !== null) cancelAnimationFrame(resizeRafId);
       resizeObserver.disconnect();
       scrollerRef.current?.removeEventListener('scroll', redrawAll);
       clearInterval(findScroller);
